@@ -1,0 +1,16 @@
+{
+  "version": "first-good-file.recipe.v1",
+  "bindings": { "sku": "Item Code", "cases": "Cases", "units_per_case": "Pack Size" },
+  "instructions": [
+    "strip SKU- from SKU",
+    "multiply cases by units per case",
+    "reject duplicate SKUs",
+    "show rejected rows first"
+  ],
+  "steps": [
+    { "op": "strip_prefix", "field": "sku", "prefix": "SKU-" },
+    { "op": "multiply", "left": "cases", "right": "units_per_case", "into": "units" },
+    { "op": "reject_duplicates", "field": "sku" },
+    { "op": "order", "rejected": "first" }
+  ]
+}

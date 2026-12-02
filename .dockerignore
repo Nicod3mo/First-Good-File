@@ -1,0 +1,11 @@
+.git
+.github
+**/node_modules
+**/target
+**/dist
+bin
+web/src/engine/pkg
+web/test-results
+web/playwright-report
+**/*.log
+.env
