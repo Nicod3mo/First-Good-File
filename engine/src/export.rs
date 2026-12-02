@@ -6,11 +6,22 @@
 //!   text (after edits) and every reason joined with `"; "`.
 //!
 //! Records end with `\n`; fields are quoted only when they hold a comma,
-//! quote or line break. Values are written as they are, never rewritten.
+//! quote or line break. Both files are comma-separated whatever separator
+//! the uploaded file used.
+//!
+//! `accepted.csv` is the feed and holds every value exactly; SKUs that a
+//! spreadsheet would run as a formula never reach it (judging rejects them).
+//! `rejected.csv` echoes the supplier's text for people to open, so a cell
+//! that a spreadsheet would run as a formula (it starts with `=`, `+`, `-` or
+//! `@`, after any spaces, or with a tab or carriage return) gets a leading
+//! apostrophe and opens as text. Plain numbers such as `-1` are left alone.
+
+use std::borrow::Cow;
 
 use csv::{Terminator, WriterBuilder};
 
 use crate::error::{EngineError, ErrorCode};
+use crate::formula::formula_start;
 use crate::process::{Disposition, JudgedRow};
 
 /// Which rows to export.
@@ -88,10 +99,10 @@ pub(crate) fn render(kind: ExportKind, rows: &[JudgedRow]) -> Result<String, Eng
                 writer
                     .write_record([
                         number.as_str(),
-                        row.original.sku.as_str(),
-                        row.original.cases.as_str(),
-                        row.original.units_per_case.as_str(),
-                        reason.as_str(),
+                        spreadsheet_safe(&row.original.sku).as_ref(),
+                        spreadsheet_safe(&row.original.cases).as_ref(),
+                        spreadsheet_safe(&row.original.units_per_case).as_ref(),
+                        spreadsheet_safe(&reason).as_ref(),
                     ])
                     .map_err(|error| failed(&error))?;
             }
@@ -105,6 +116,17 @@ pub(crate) fn render(kind: ExportKind, rows: &[JudgedRow]) -> Result<String, Eng
 
 fn number(value: Option<u64>) -> String {
     value.map(|value| value.to_string()).unwrap_or_default()
+}
+
+/// Supplier text that a spreadsheet would run as a formula when the export
+/// is opened gets a leading apostrophe so it opens as text; a plain number
+/// such as `-1` or `+3` is not a formula and is written unchanged.
+fn spreadsheet_safe(cell: &str) -> Cow<'_, str> {
+    if cell.starts_with(['\t', '\r']) || formula_start(cell).is_some() {
+        Cow::Owned(format!("'{cell}"))
+    } else {
+        Cow::Borrowed(cell)
+    }
 }
 
 /// Writing equally wide records of `&str` into a `Vec` cannot fail.

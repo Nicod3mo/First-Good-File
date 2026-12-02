@@ -47,20 +47,22 @@ type Planner interface {
 
 // Config configures the handler.
 type Config struct {
-	StaticDir string       // directory with the built web app (index.html); "" serves no app
-	Planner   Planner      // nil disables the AI endpoint
-	Logger    *slog.Logger // nil discards logs
+	StaticDir      string       // directory with the built web app (index.html); "" serves no app
+	Planner        Planner      // nil disables the AI endpoint
+	AIPlansPerHour int          // AI plans allowed per hour; 0 means DefaultAIPlansPerHour
+	Logger         *slog.Logger // nil discards logs
 }
 
 type server struct {
 	static  fs.FS
 	planner Planner
+	aiLimit *planLimiter
 	log     *slog.Logger
 }
 
 // New returns the handler for the whole app.
 func New(cfg Config) http.Handler {
-	s := &server{planner: cfg.Planner, log: cfg.Logger}
+	s := &server{planner: cfg.Planner, aiLimit: newPlanLimiter(cfg.AIPlansPerHour, time.Now), log: cfg.Logger}
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)
 	}
@@ -192,6 +194,20 @@ func (s *server) aiPlan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &apiError{status: http.StatusUnprocessableEntity, Code: "invalid_request", Message: msg})
 		return
 	}
+	release, why, wait := s.aiLimit.acquire()
+	switch why {
+	case limitBusy:
+		writeLimited(w, wait, "ai_busy",
+			"Other AI plans are being made on this server right now. Try again in a few seconds.")
+		return
+	case limitRate:
+		s.log.Warn("AI plan limit reached", "plans_per_hour", s.aiLimit.perHour)
+		writeLimited(w, wait, "ai_rate_limited", fmt.Sprintf(
+			"This server makes at most %s per hour, and that limit is reached. "+
+				"Try again in %s, or use the instruction bar.", plural(s.aiLimit.perHour, "AI plan"), waitText(wait)))
+		return
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), AITimeout)
 	defer cancel()
 	preview, err := s.planner.Plan(ctx, instruction, req.Columns)
@@ -203,7 +219,11 @@ func (s *server) aiPlan(w http.ResponseWriter, r *http.Request) {
 			writeError(w, &apiError{status: http.StatusUnprocessableEntity, Code: "ai_invalid_plan",
 				Message: planErr.Message, Supported: grammar.Forms()})
 		case errors.As(err, &upErr):
-			s.log.Warn("AI plan request failed", "error", err)
+			if r.Context().Err() != nil {
+				s.log.Info("AI plan cancelled by the client")
+			} else {
+				s.log.Warn("AI plan request failed", "error", err)
+			}
 			writeError(w, &apiError{status: http.StatusBadGateway, Code: "ai_unavailable", Message: upErr.Message})
 		default:
 			s.log.Error("AI plan failed", "error", err)
@@ -443,13 +463,27 @@ func (s *server) serveFile(w http.ResponseWriter, r *http.Request, name string) 
 
 // Middleware.
 
+// ContentSecurityPolicy lets pages load scripts, styles, images and data
+// from this server only. 'wasm-unsafe-eval' lets the engine's WebAssembly
+// compile; nothing else may evaluate code, frame the app or submit forms.
+const ContentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; " +
+	"img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; " +
+	"form-action 'none'; object-src 'none'"
+
 // secured sets the security headers, and no-store on the API and health.
+// Strict-Transport-Security is sent only over HTTPS: when the server
+// terminates TLS itself, or when a proxy in front says the client used
+// HTTPS (X-Forwarded-Proto). Browsers ignore it over plain HTTP anyway.
 func secured(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Frame-Options", "DENY")
+		h.Set("Content-Security-Policy", ContentSecurityPolicy)
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			h.Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		if p := r.URL.Path; p == "/api" || strings.HasPrefix(p, "/api/") || p == "/healthz" {
 			h.Set("Cache-Control", "no-store")
 		}

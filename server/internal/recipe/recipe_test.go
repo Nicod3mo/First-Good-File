@@ -172,6 +172,24 @@ func TestValidateAcceptsVariants(t *testing.T) {
 			},
 		},
 		{
+			name: "prefixes in any script",
+			mutate: func(d map[string]any) {
+				d["steps"] = []any{
+					map[string]any{"op": "strip_prefix", "field": "sku", "prefix": "SKÜ-"},
+					map[string]any{"op": "strip_prefix", "field": "sku", "prefix": "品番-"},
+				}
+				d["instructions"] = []any{"strip SKÜ- from SKU", "strip 品番- from SKU"}
+			},
+		},
+		{
+			name: "prefix of exactly 32 characters, counted as characters",
+			mutate: func(d map[string]any) {
+				p := strings.Repeat("Ü", 32)
+				docStep(d, 0)["prefix"] = p
+				d["instructions"].([]any)[0] = "strip " + p + " from SKU"
+			},
+		},
+		{
 			name: "prefix of exactly 32 printable characters",
 			mutate: func(d map[string]any) {
 				p := strings.Repeat("A", 31) + "~"
@@ -306,19 +324,25 @@ func TestValidateRejects(t *testing.T) {
 		{"order rejected is case-sensitive", func(d map[string]any) { docStep(d, 3)["rejected"] = "First" },
 			nil, CodeInvalidRecipe, "steps[3].rejected", `"first" or "last"`, 0},
 		{"prefix empty", func(d map[string]any) { docStep(d, 0)["prefix"] = "" },
-			nil, CodeInvalidRecipe, "steps[0].prefix", "1 to 32 printable ASCII", 0},
+			nil, CodeInvalidRecipe, "steps[0].prefix", "1 to 32 printable characters", 0},
 		{"prefix too long", func(d map[string]any) { docStep(d, 0)["prefix"] = strings.Repeat("A", MaxPrefixChars+1) },
-			nil, CodeInvalidRecipe, "steps[0].prefix", "1 to 32 printable ASCII", 0},
+			nil, CodeInvalidRecipe, "steps[0].prefix", "1 to 32 printable characters", 0},
 		{"prefix with a space", func(d map[string]any) { docStep(d, 0)["prefix"] = "SKU -" },
 			nil, CodeInvalidRecipe, "steps[0].prefix", "no spaces", 0},
-		{"prefix not ASCII", func(d map[string]any) { docStep(d, 0)["prefix"] = "SKÜ-" },
-			nil, CodeInvalidRecipe, "steps[0].prefix", "printable ASCII", 0},
+		{"prefix too long in characters", func(d map[string]any) { docStep(d, 0)["prefix"] = strings.Repeat("Ü", MaxPrefixChars+1) },
+			nil, CodeInvalidRecipe, "steps[0].prefix", "1 to 32 printable characters", 0},
+		{"prefix with a zero-width space", func(d map[string]any) { docStep(d, 0)["prefix"] = "SKU\u200b-" },
+			nil, CodeInvalidRecipe, "steps[0].prefix", "printable characters", 0},
+		{"prefix with a no-break space", func(d map[string]any) { docStep(d, 0)["prefix"] = "SKU\u00a0-" },
+			nil, CodeInvalidRecipe, "steps[0].prefix", "no spaces", 0},
+		{"prefix wrapped in curly quotes", func(d map[string]any) { docStep(d, 0)["prefix"] = "\u201cSKU-\u201d" },
+			nil, CodeInvalidRecipe, "steps[0].prefix", "surrounding quotes", 0},
 		{"prefix wrapped in double quotes", func(d map[string]any) { docStep(d, 0)["prefix"] = `"SKU-"` },
 			nil, CodeInvalidRecipe, "steps[0].prefix", "surrounding quotes", 0},
 		{"prefix wrapped in single quotes", func(d map[string]any) { docStep(d, 0)["prefix"] = "'SKU-'" },
 			nil, CodeInvalidRecipe, "steps[0].prefix", "surrounding quotes", 0},
 		{"prefix with a control character", func(d map[string]any) { docStep(d, 0)["prefix"] = "SKU\t" },
-			nil, CodeInvalidRecipe, "steps[0].prefix", "printable ASCII", 0},
+			nil, CodeInvalidRecipe, "steps[0].prefix", "printable characters", 0},
 
 		// Steps: rules across steps.
 		{"multiply twice", func(d map[string]any) {
@@ -515,12 +539,12 @@ func TestFromInstructionsErrors(t *testing.T) {
 			CodeInvalidInstruction, 2, strings.Repeat("y", 201), "longer than 200"},
 		{"too many instructions", seventeen, demoBindings, nil,
 			CodeInvalidInstruction, 17, "strip X- from SKU", "at most 16 instructions"},
-		{"prefix outside the allowed characters", []string{"strip SKÜ- from SKU"}, demoBindings, nil,
-			CodeInvalidInstruction, 1, "strip SKÜ- from SKU", "the prefix in"},
+		{"prefix outside the allowed characters", []string{"strip SKU\u200b- from SKU"}, demoBindings, nil,
+			CodeInvalidInstruction, 1, "strip SKU\u200b- from SKU", "the prefix in"},
 		{"empty quoted prefix", []string{`strip "" from SKU`}, demoBindings, nil,
 			CodeInvalidInstruction, 1, `strip "" from SKU`, "the prefix in"},
 		{"prefix too long", []string{"strip " + strings.Repeat("P", 33) + " from SKU"}, demoBindings, nil,
-			CodeInvalidInstruction, 1, "strip " + strings.Repeat("P", 33) + " from SKU", "1 to 32 printable ASCII"},
+			CodeInvalidInstruction, 1, "strip " + strings.Repeat("P", 33) + " from SKU", "1 to 32 printable characters"},
 		{"repeated instruction", []string{"multiply cases by units per case", "", "multiply cases by pack size"},
 			demoBindings, nil, CodeInvalidInstruction, 3, "multiply cases by pack size", "repeats line 1"},
 		{"order not last", []string{"show rejected rows first", "reject duplicate SKUs"}, demoBindings, nil,
@@ -533,6 +557,9 @@ func TestFromInstructionsErrors(t *testing.T) {
 			CodeInvalidBindings, 0, "", `"units_per_case" is missing`},
 		{"binding not in the file", defaultInstructions, `{"sku":"SKU","cases":"Cases","units_per_case":"Pack Size"}`,
 			demoHeaders, CodeUnknownHeader, 0, "", `"SKU", which is not a header`},
+		{"binding to a header that two columns share", defaultInstructions, demoBindings,
+			[]string{"Item Code", "Cases", "Pack Size", "Cases"}, CodeUnknownHeader, 0, "",
+			`"cases" names "Cases", which heads more than one column (columns 2 and 4)`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -580,5 +607,22 @@ func TestDecodeStepIsStrict(t *testing.T) {
 		if _, err := DecodeStep(json.RawMessage(raw), 0); err == nil {
 			t.Errorf("DecodeStep(%s) succeeded; want an error", raw)
 		}
+	}
+}
+
+func TestCheckHeadersNeedsEachBindingToNameOneColumn(t *testing.T) {
+	b := Bindings{SKU: "Item Code", Cases: "Qty", UnitsPerCase: "Pack"}
+	if err := CheckHeaders(b, []string{"Item Code", "Qty", "Pack", "Qty "}); err != nil {
+		t.Errorf("headers that differ by a space are different columns: %v", err)
+	}
+	err := CheckHeaders(b, []string{"Qty", "Item Code", "Pack", "Notes", "Qty"})
+	re := asError(t, err)
+	if re.Code != CodeUnknownHeader || re.Path != "bindings.cases" || re.Header != "Qty" ||
+		!strings.Contains(re.Message, "columns 1 and 5") || !strings.Contains(re.Message, "rename one of them") {
+		t.Errorf("CheckHeaders = %+v", re)
+	}
+	// Columns nobody binds may repeat their names.
+	if err := CheckHeaders(b, []string{"Item Code", "Qty", "Pack", "Notes", "Notes"}); err != nil {
+		t.Errorf("an unbound repeated header was refused: %v", err)
 	}
 }

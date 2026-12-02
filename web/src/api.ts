@@ -24,6 +24,14 @@ export type ApiResult<T> = { ok: true; value: T } | { ok: false; error: ApiError
 /** Request bodies are capped at 64 KiB by the server; keep well below it. */
 const MAX_HEADERS_BYTES = 32 * 1024;
 
+const utf8 = new TextEncoder();
+
+/** Size on the wire: the server counts UTF-8 bytes, not UTF-16 code units. */
+const byteLength = (text: string) => utf8.encode(text).length;
+
+/** Characters as the server and engine count them (code points). */
+const charLength = (text: string) => Array.from(text).length;
+
 async function call<T>(
   path: string,
   schema: z.ZodType<T>,
@@ -86,7 +94,7 @@ async function call<T>(
 
 /** Sends all header names when they fit; otherwise only the bound ones. */
 export function headersForRequest(headers: string[], bindings: Bindings): string[] {
-  if (JSON.stringify(headers).length <= MAX_HEADERS_BYTES) return headers;
+  if (byteLength(JSON.stringify(headers)) <= MAX_HEADERS_BYTES) return headers;
   return [...new Set([bindings.sku, bindings.cases, bindings.units_per_case])];
 }
 
@@ -136,8 +144,8 @@ function columnsForAi(headers: string[]): string[] {
   const columns: string[] = [];
   let size = 0;
   for (const header of headers) {
-    if (header.length === 0 || header.length > 128) continue;
-    size += header.length + 4;
+    if (header.length === 0 || charLength(header) > 128) continue;
+    size += byteLength(JSON.stringify(header)) + 1;
     if (size > MAX_HEADERS_BYTES) break;
     columns.push(header);
   }

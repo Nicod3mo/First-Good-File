@@ -16,7 +16,7 @@ import { LogoMark } from "./components/icons";
 import { formatRecipe, RecipePanel } from "./components/RecipePanel";
 import { ReviewPanel, ReviewPlaceholder, type PendingFlip } from "./components/ReviewPanel";
 import { SourcePanel, type LoadedSource } from "./components/SourcePanel";
-import { downloadText, readFileText } from "./download";
+import { downloadText } from "./download";
 import {
   errorMessage,
   exportCsv,
@@ -26,6 +26,14 @@ import {
   type ExportKind,
   type InspectResult,
 } from "./engine/engine";
+import {
+  fileKind,
+  otherFileMessage,
+  readCsvFile,
+  readRecipeFile,
+  workbookMessage,
+  type TextResult,
+} from "./files";
 import { captureRows, type FlipOutcome } from "./review/flip";
 import { handlers } from "./review/registry";
 import {
@@ -53,7 +61,10 @@ import {
 const MAX_CSV_BYTES = 5 * 1024 * 1024;
 
 type EngineState = { status: "loading" } | { status: "ready" } | { status: "error"; message: string };
-type Busy = null | "demo" | "csv" | "instructions" | "bindings" | "recipe" | "ai";
+/** The request in flight that changes the file or the recipe (AI previews are tracked apart). */
+type Busy = null | "demo" | "csv" | "instructions" | "bindings" | "recipe" | "ai-apply";
+
+const STILL_LOADING = "A file is still loading. Pick or drop the next file once it has loaded.";
 
 const distinct = (bindings: Bindings) =>
   new Set([bindings.sku, bindings.cases, bindings.units_per_case]).size === 3;
@@ -61,24 +72,42 @@ const distinct = (bindings: Bindings) =>
 const sameBindings = (a: Bindings | null, b: Bindings | null) =>
   !!a && !!b && FIELDS.every((field) => a[field] === b[field]);
 
-/** Keeps the current bindings when the new file has those headers; else uses suggestions. */
+const utf8Length = (text: string) => new TextEncoder().encode(text).length;
+
+const rowCount = (rows: number) => `${rows} row${rows === 1 ? "" : "s"}`;
+
+/**
+ * Keeps the current bindings when the new file has each of those headers
+ * exactly once; else uses the engine's suggestions, then the first free
+ * headers. A header name that heads two columns cannot be bound, so it is
+ * chosen only when nothing else is left.
+ */
 function chooseBindings(inspected: InspectResult, preferred: Bindings | null): Bindings {
   const { headers } = inspected;
-  if (preferred && distinct(preferred) && FIELDS.every((field) => headers.includes(preferred[field]))) {
+  const once = (header: string) => headers.indexOf(header) === headers.lastIndexOf(header);
+  if (
+    preferred &&
+    distinct(preferred) &&
+    FIELDS.every((field) => headers.includes(preferred[field]) && once(preferred[field]))
+  ) {
     return preferred;
   }
   const used = new Set<string>();
   const chosen: Partial<Bindings> = {};
   for (const field of FIELDS) {
     const suggestion = inspected.suggested?.[field];
-    if (suggestion && headers.includes(suggestion) && !used.has(suggestion)) {
+    if (suggestion && headers.includes(suggestion) && once(suggestion) && !used.has(suggestion)) {
       chosen[field] = suggestion;
       used.add(suggestion);
     }
   }
   for (const field of FIELDS) {
     if (chosen[field] === undefined) {
-      const free = headers.find((header) => !used.has(header)) ?? headers[0] ?? "";
+      const free =
+        headers.find((header) => !used.has(header) && once(header)) ??
+        headers.find((header) => !used.has(header)) ??
+        headers[0] ??
+        "";
       chosen[field] = free;
       used.add(free);
     }
@@ -94,6 +123,9 @@ function instructionLines(draft: string): string[] {
 }
 
 const localError = (message: string, code = "client"): ApiError => ({ status: 0, code, message });
+
+/** True while the user drags files (not text or links) over the page. */
+const draggingFiles = (event: DragEvent) => event.dataTransfer?.types.includes("Files") ?? false;
 
 export function App() {
   const [engine, setEngine] = useState<EngineState>({ status: "loading" });
@@ -111,17 +143,21 @@ export function App() {
   const [recipeError, setRecipeError] = useState<ApiError | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [aiPreview, setAiPreview] = useState<AiPreview | null>(null);
+  const [aiPlanning, setAiPlanning] = useState(false);
   const [aiError, setAiError] = useState<ApiError | null>(null);
   const [notice, setNotice] = useState("");
   const [model, setModel] = useState<ReviewModel>(initialReviewModel);
   const [generation, setGeneration] = useState(0);
+  const [dropping, setDropping] = useState(false);
 
   const demoRef = useRef<Demo | null>(null);
   const recipeSeq = useRef(0);
+  const aiSeq = useRef(0);
   const baselineRef = useRef<Map<number, Cells>>(new Map());
   const modelRef = useRef(model);
   const reviewRootRef = useRef<HTMLDivElement | null>(null);
   const pendingFlip = useRef<PendingFlip | null>(null);
+  const dragDepth = useRef(0);
 
   const announce = useCallback((text: string) => {
     setNotice((previous) => (previous === text ? `${text} ` : text));
@@ -155,6 +191,13 @@ export function App() {
   const cancelRecipeRequests = useCallback(() => {
     recipeSeq.current += 1;
     setBusy(null);
+  }, []);
+
+  /** A new file drops the AI plan and ignores a preview still on its way: it named the old columns. */
+  const dropAiPlan = useCallback(() => {
+    aiSeq.current += 1;
+    setAiPlanning(false);
+    setAiPreview(null);
   }, []);
 
   // ---- json-render actions: the registry's handlers write through this setter ----
@@ -191,6 +234,9 @@ export function App() {
         text: demo.csv,
         headers: inspected.value.headers,
         rows: inspected.value.rows,
+        blankRows: inspected.value.blank_rows,
+        delimiter: inspected.value.delimiter,
+        encoding: "UTF-8",
         kind: "demo",
       });
       setRecipe(demo.recipe);
@@ -202,11 +248,11 @@ export function App() {
       setInstructionError(null);
       setRecipeError(null);
       setExportError(null);
-      setAiPreview(null);
+      dropAiPlan();
       resetReview();
-      announce(`Loaded the demo: ${inspected.value.rows} rows.`);
+      announce(`Loaded the demo: ${rowCount(inspected.value.rows)}.`);
     },
-    [announce, resetReview, cancelRecipeRequests],
+    [announce, resetReview, cancelRecipeRequests, dropAiPlan],
   );
 
   useEffect(() => {
@@ -263,17 +309,39 @@ export function App() {
   const onCsvFile = useCallback(
     async (file: File) => {
       if (engine.status !== "ready") return;
-      if (file.size > MAX_CSV_BYTES) {
-        setSourceError(`${file.name} is larger than 5 MiB. Split the file and review it in parts.`);
+      // One file at a time: a second one would race the first to the review.
+      if (busy === "csv" || busy === "demo") {
+        setSourceError(STILL_LOADING);
+        return;
+      }
+      if (fileKind(file) === "workbook") {
+        setSourceError(workbookMessage(file.name));
+        return;
+      }
+      const tooLarge = `${file.name} is larger than 5 MiB. Split the file and review it in parts.`;
+      // UTF-16 takes up to twice the bytes of the same text in UTF-8, the size the limit counts.
+      if (file.size > 2 * MAX_CSV_BYTES) {
+        setSourceError(tooLarge);
         return;
       }
       setBusy("csv");
-      let text: string;
+      let read: TextResult;
       try {
-        text = await readFileText(file);
+        read = await readCsvFile(file);
       } catch (err) {
         setBusy(null);
         setSourceError(`${file.name} could not be read: ${errorMessage(err)}`);
+        return;
+      }
+      if (!read.ok) {
+        setBusy(null);
+        setSourceError(read.message);
+        return;
+      }
+      const { text, encoding } = read;
+      if (utf8Length(text) > MAX_CSV_BYTES) {
+        setBusy(null);
+        setSourceError(tooLarge);
         return;
       }
       const inspected = inspectCsv(text);
@@ -298,30 +366,37 @@ export function App() {
         text,
         headers: inspected.value.headers,
         rows: inspected.value.rows,
+        blankRows: inspected.value.blank_rows,
+        delimiter: inspected.value.delimiter,
+        encoding,
         kind: "upload",
       });
       setBindings(nextBindings);
       setSourceError(null);
       setExportError(null);
-      setAiPreview(null);
+      dropAiPlan();
       resetReview();
       if (result.ok) {
         setRecipe(result.value);
         setBindingError(null);
         setInstructionError(null);
-        announce(`Loaded ${file.name}: ${inspected.value.rows} rows. Check the column bindings.`);
+        announce(`Loaded ${file.name}: ${rowCount(inspected.value.rows)}. Check the column bindings.`);
       } else {
         setRecipe(null);
         setBindingError(result.error.message);
+        announce(`Loaded ${file.name}: ${rowCount(inspected.value.rows)}. The column bindings need a fix before review.`);
       }
     },
-    [engine.status, recipe, bindings, applied, latestRecipe, resetReview, announce],
+    [engine.status, busy, recipe, bindings, applied, latestRecipe, resetReview, dropAiPlan, announce],
   );
 
   const onBindingChange = useCallback(
     async (field: Field, header: string) => {
       if (!source || !bindings) return;
+      // Picking a column another field uses swaps the two fields' columns.
+      const other = FIELDS.find((candidate) => candidate !== field && bindings[candidate] === header);
       const next: Bindings = { ...bindings, [field]: header };
+      if (other) next[other] = bindings[field];
       setBindings(next);
       if (!distinct(next)) {
         cancelRecipeRequests();
@@ -334,36 +409,49 @@ export function App() {
       );
       if (!current) return;
       if (!result.ok) {
+        // The selects go back to the columns the review still uses.
+        setBindings(recipe?.bindings ?? bindings);
         setBindingError(result.error.message);
         return;
       }
       setRecipe(result.value);
       resetReview();
-      announce(`${FIELD_LABELS[field]} now reads from “${header}”.`);
+      announce(
+        other
+          ? `${FIELD_LABELS[field]} now reads from “${header}”, and ${FIELD_LABELS[other]} from “${bindings[field]}”.`
+          : `${FIELD_LABELS[field]} now reads from “${header}”.`,
+      );
     },
-    [source, bindings, applied, latestRecipe, cancelRecipeRequests, resetReview, announce],
+    [source, bindings, recipe, applied, latestRecipe, cancelRecipeRequests, resetReview, announce],
   );
 
+  /** Compiles instruction lines; errors go to the panel the lines came from. */
   const applyInstructionLines = useCallback(
-    async (lines: string[]) => {
+    async (lines: string[], from: "instructions" | "ai") => {
       if (!bindings) return false;
       if (!distinct(bindings)) {
         setBindingError("Choose a different column for each field.");
         return false;
       }
-      const { result, current } = await latestRecipe("instructions", () =>
+      const { result, current } = await latestRecipe(from === "ai" ? "ai-apply" : "instructions", () =>
         compileInstructions(lines, bindings, source?.headers ?? null),
       );
       if (!current) return false;
       if (!result.ok) {
-        setInstructionError(result.error);
-        announce("The instructions were not applied.");
+        if (from === "ai") {
+          setAiError(result.error);
+          announce("The plan was not applied.");
+        } else {
+          setInstructionError(result.error);
+          announce("The instructions were not applied.");
+        }
         return false;
       }
       setRecipe(result.value);
       setApplied(result.value.instructions);
       setDraft(result.value.instructions.join("\n"));
       setInstructionError(null);
+      setAiError(null);
       announce(`Applied ${result.value.steps.length} recipe step${result.value.steps.length === 1 ? "" : "s"}.`);
       return true;
     },
@@ -371,7 +459,7 @@ export function App() {
   );
 
   const onApplyInstructions = useCallback(() => {
-    void applyInstructionLines(instructionLines(draft));
+    void applyInstructionLines(instructionLines(draft), "instructions");
   }, [applyInstructionLines, draft]);
 
   const onInsertExample = useCallback((example: string) => {
@@ -394,7 +482,8 @@ export function App() {
         announce("The recipe was not applied.");
         return;
       }
-      const changedBindings = !sameBindings(result.value.bindings, bindings);
+      // Edits belong to the columns the review read them from.
+      const changedBindings = !sameBindings(result.value.bindings, recipe?.bindings ?? null);
       setRecipe(result.value);
       setBindings(result.value.bindings);
       setApplied(result.value.instructions);
@@ -405,21 +494,37 @@ export function App() {
       if (changedBindings) resetReview();
       announce(`Recipe applied from ${label}.`);
     },
-    [source, bindings, latestRecipe, resetReview, announce],
+    [source, recipe, latestRecipe, resetReview, announce],
   );
 
   const onRecipeFile = useCallback(
     async (file: File) => {
+      // A recipe is checked against the file's headers, so it waits for a file that is loading.
+      if (busy === "csv" || busy === "demo" || busy === "recipe") {
+        setRecipeError(localError(`${file.name} was not applied: wait until the file or recipe has loaded.`));
+        return;
+      }
+      let read: TextResult;
+      try {
+        read = await readRecipeFile(file);
+      } catch (err) {
+        setRecipeError(localError(`${file.name} could not be read: ${errorMessage(err)}`));
+        return;
+      }
+      if (!read.ok) {
+        setRecipeError(localError(read.message, "invalid_json"));
+        return;
+      }
       let value: unknown;
       try {
-        value = JSON.parse(await readFileText(file));
+        value = JSON.parse(read.text);
       } catch {
         setRecipeError(localError(`${file.name} is not valid JSON.`, "invalid_json"));
         return;
       }
       await applyRecipeObject(value, file.name);
     },
-    [applyRecipeObject],
+    [busy, applyRecipeObject],
   );
 
   const onApplyRecipeJson = useCallback(
@@ -436,6 +541,64 @@ export function App() {
     [applyRecipeObject],
   );
 
+  // ---- drag and drop anywhere on the page: a CSV loads like an upload, a .json applies as a recipe ----
+
+  useEffect(() => {
+    const enter = (event: DragEvent) => {
+      if (!draggingFiles(event)) return;
+      event.preventDefault();
+      dragDepth.current += 1;
+      setDropping(true);
+    };
+    const over = (event: DragEvent) => {
+      if (!draggingFiles(event)) return;
+      // Without this the browser would open the dropped file in place of the app.
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    };
+    const leave = (event: DragEvent) => {
+      if (!draggingFiles(event)) return;
+      dragDepth.current = Math.max(0, dragDepth.current - 1);
+      if (dragDepth.current === 0) setDropping(false);
+    };
+    const drop = (event: DragEvent) => {
+      if (!draggingFiles(event)) return;
+      event.preventDefault();
+      dragDepth.current = 0;
+      setDropping(false);
+      const files = Array.from(event.dataTransfer?.files ?? []);
+      const [file] = files;
+      if (!file) return;
+      if (files.length > 1) {
+        setSourceError(`Drop one file at a time: ${files.length} files were dropped, and none was loaded.`);
+        return;
+      }
+      switch (fileKind(file)) {
+        case "recipe":
+          void onRecipeFile(file);
+          return;
+        case "csv":
+          void onCsvFile(file);
+          return;
+        case "workbook":
+          setSourceError(workbookMessage(file.name));
+          return;
+        case "other":
+          setSourceError(otherFileMessage(file.name));
+      }
+    };
+    window.addEventListener("dragenter", enter);
+    window.addEventListener("dragover", over);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragenter", enter);
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("drop", drop);
+    };
+  }, [onCsvFile, onRecipeFile]);
+
   const onDownloadRecipe = useCallback(() => {
     if (!recipe) return;
     downloadText("first-good-file.recipe.json", formatRecipe(recipe), "application/json");
@@ -446,11 +609,13 @@ export function App() {
 
   const onAiPreview = useCallback(
     async (instruction: string) => {
-      setBusy("ai");
+      const seq = ++aiSeq.current;
+      setAiPlanning(true);
       setAiError(null);
       setAiPreview(null);
       const result = await previewAiPlan(instruction, source?.headers ?? []);
-      setBusy(null);
+      if (seq !== aiSeq.current) return;
+      setAiPlanning(false);
       if (!result.ok) {
         setAiError(result.error);
         return;
@@ -462,8 +627,8 @@ export function App() {
 
   const onAiApply = useCallback(async () => {
     if (!aiPreview) return;
-    setDraft(aiPreview.instructions.join("\n"));
-    const ok = await applyInstructionLines(aiPreview.instructions);
+    // The instruction bar changes only once the plan has compiled.
+    const ok = await applyInstructionLines(aiPreview.instructions, "ai");
     if (ok) setAiPreview(null);
   }, [aiPreview, applyInstructionLines]);
 
@@ -530,7 +695,10 @@ export function App() {
         return;
       }
       setExportError(null);
-      downloadText(result.value.filename, result.value.csv, "text/csv;charset=utf-8");
+      // rejected.csv is for people: a byte order mark makes Excel read it as
+      // UTF-8. accepted.csv is the feed and stays byte for byte as the engine wrote it.
+      const text = which === "rejected" ? `﻿${result.value.csv}` : result.value.csv;
+      downloadText(result.value.filename, text, "text/csv;charset=utf-8");
       announce(`Exported ${result.value.filename}.`);
     },
     [source, recipe, edits, announce],
@@ -540,6 +708,8 @@ export function App() {
 
   const result = outcome?.ok ? outcome.value : null;
   const editedCount = countEditedRows(edits);
+  // While a file loads, controls that would compile a recipe against the old headers wait.
+  const loading = busy === "csv" || busy === "demo";
 
   let review: ReactNode;
   if (engine.status === "error") {
@@ -609,6 +779,13 @@ export function App() {
       <a className="skip-link" href="#review">
         Skip to the review
       </a>
+      {dropping ? (
+        <div className="drop-overlay" aria-hidden="true">
+          <p>
+            Drop a CSV to review it, or a recipe <code>.json</code> to apply it.
+          </p>
+        </div>
+      ) : null}
       <header className="topbar">
         <div className="brand">
           <LogoMark />
@@ -643,7 +820,7 @@ export function App() {
           <BindingPanel
             headers={source?.headers ?? []}
             bindings={bindings}
-            disabled={!source}
+            disabled={!source || loading}
             error={bindingError}
             onChange={(field, header) => void onBindingChange(field, header)}
           />
@@ -652,7 +829,7 @@ export function App() {
             applied={applied}
             grammar={caps?.grammar ?? []}
             busy={busy === "instructions"}
-            disabled={!bindings}
+            disabled={!bindings || loading}
             error={instructionError}
             onDraftChange={setDraft}
             onApply={onApplyInstructions}
@@ -660,8 +837,9 @@ export function App() {
           />
           {caps?.ai ? (
             <AiPanel
-              disabled={!bindings}
-              busy={busy === "ai"}
+              disabled={!bindings || loading}
+              busy={aiPlanning}
+              applying={busy === "ai-apply"}
               preview={aiPreview}
               error={aiError}
               onPreview={(instruction) => void onAiPreview(instruction)}
@@ -674,7 +852,7 @@ export function App() {
           ) : null}
           <RecipePanel
             recipe={recipe}
-            busy={busy === "recipe"}
+            busy={busy === "recipe" || loading}
             error={recipeError}
             onDownload={onDownloadRecipe}
             onRecipeFile={(file) => void onRecipeFile(file)}

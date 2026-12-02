@@ -12,9 +12,10 @@ use csv::StringRecord;
 use serde::Serialize;
 
 use crate::edits::Edits;
-use crate::limits::MAX_LISTED_DUPLICATE_ROWS;
+use crate::formula::formula_start;
+use crate::limits::{MAX_LISTED_DUPLICATE_ROWS, MAX_WHOLE_NUMBER};
 use crate::recipe::{Columns, Placement, Step};
-use crate::table::Table;
+use crate::table::{Table, cells};
 
 pub(crate) const SKU_MISSING: &str = "SKU is missing";
 pub(crate) const CASES_INVALID: &str = "cases must be a whole number of 0 or more";
@@ -76,7 +77,7 @@ pub(crate) struct Judgement {
     pub(crate) accepted: usize,
     pub(crate) rejected: usize,
     /// Checked sum of accepted units; `None` without a `multiply` step or
-    /// when the sum does not fit in 64 bits (`total_units_overflow`).
+    /// when the sum is above `MAX_WHOLE_NUMBER` (`total_units_overflow`).
     pub(crate) total_units: Option<u64>,
     pub(crate) total_units_overflow: bool,
     pub(crate) order: RowOrder,
@@ -119,13 +120,25 @@ impl<'a> Plan<'a> {
 /// Judges every data row of `table`.
 pub(crate) fn judge(table: &Table, columns: Columns, steps: &[Step], edits: &Edits) -> Judgement {
     let plan = Plan::new(steps);
+    let width = table.width();
     let mut rows: Vec<JudgedRow> = table
         .rows()
         .iter()
-        .enumerate()
-        .map(|(index, record)| {
-            let row = index.saturating_add(2);
-            judge_row(row, cell_text(record, columns, edits, row), &plan)
+        .map(|data| {
+            let text = cell_text(&data.cells, columns, edits, data.number);
+            let mut judged = judge_row(data.number, text, &plan);
+            // An edit means the analyst has checked the row's values against
+            // the misaligned cells, so only unedited rows are held to the shape.
+            let shape = if edits.get(data.number).is_some() {
+                None
+            } else {
+                shape_reason(&data.cells, width)
+            };
+            if let Some(reason) = shape {
+                judged.reasons.insert(0, reason);
+                judged.disposition = Disposition::Rejected;
+            }
+            judged
         })
         .collect();
     if plan.reject_duplicates {
@@ -145,6 +158,7 @@ pub(crate) fn judge(table: &Table, columns: Columns, steps: &[Step], edits: &Edi
             .filter(|row| row.disposition == Disposition::Accepted)
             .try_fold(0_u64, |sum, row| {
                 sum.checked_add(row.normalized.units.unwrap_or(0))
+                    .filter(|sum| *sum <= MAX_WHOLE_NUMBER)
             })
     });
     let (total_units, total_units_overflow) = match total {
@@ -175,6 +189,26 @@ pub(crate) fn judge(table: &Table, columns: Columns, steps: &[Step], edits: &Edi
     }
 }
 
+/// A row with fewer cells than the header, or with text beyond the last
+/// column, does not line up with the headers (a missing cell or an unquoted
+/// separator), so its values cannot be trusted. Extra cells that are blank,
+/// such as a trailing separator, are harmless.
+fn shape_reason(record: &StringRecord, width: usize) -> Option<String> {
+    let count = record.len();
+    let misaligned = count < width
+        || record
+            .iter()
+            .skip(width)
+            .any(|cell| !cell.trim().is_empty());
+    misaligned.then(|| {
+        format!(
+            "the row has {} but the header row has {}",
+            cells(count),
+            cells(width)
+        )
+    })
+}
+
 fn cell_text(record: &StringRecord, columns: Columns, edits: &Edits, row: usize) -> CellText {
     let edit = edits.get(row);
     let cell = |edited: Option<&String>, column: usize| match edited {
@@ -197,6 +231,12 @@ fn judge_row(row: usize, original: CellText, plan: &Plan<'_>) -> JudgedRow {
     let sku = normalize_sku(&original.sku, &plan.prefixes);
     if sku.is_empty() {
         reasons.push(SKU_MISSING.to_owned());
+    } else if let Some(first) = formula_start(&sku) {
+        // Accepted SKUs go into the feed exactly as they are, so a SKU that a
+        // spreadsheet would run as a formula is rejected instead of rewritten.
+        reasons.push(format!(
+            "SKU starts with \"{first}\", which spreadsheets run as a formula"
+        ));
     }
 
     let cases = match parse_whole(&original.cases) {
@@ -229,7 +269,9 @@ fn judge_row(row: usize, original: CellText, plan: &Plan<'_>) -> JudgedRow {
 
     let units = match (plan.multiply, cases, units_per_case) {
         (true, Some(cases), Some(units_per_case)) => {
-            let units = cases.checked_mul(units_per_case);
+            let units = cases
+                .checked_mul(units_per_case)
+                .filter(|units| *units <= MAX_WHOLE_NUMBER);
             if units.is_none() {
                 reasons.push(UNITS_OVERFLOW.to_owned());
             }
@@ -288,8 +330,12 @@ fn parse_whole(text: &str) -> Whole {
     } else if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         Whole::Malformed
     } else {
-        // Only overflow can fail here: the text is non-empty ASCII digits.
-        digits.parse::<u64>().map_or(Whole::TooLarge, Whole::Number)
+        // The text is non-empty ASCII digits, so only size can fail here.
+        digits
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value <= MAX_WHOLE_NUMBER)
+            .map_or(Whole::TooLarge, Whole::Number)
     }
 }
 

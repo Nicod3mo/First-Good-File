@@ -12,6 +12,9 @@
 //	STATIC_DIR             directory of the built web app (default ../web/dist)
 //	ANTHROPIC_API_KEY      together with FIRST_GOOD_FILE_MODEL, enables AI plans
 //	FIRST_GOOD_FILE_MODEL  model used for AI plans
+//	FIRST_GOOD_FILE_AI_PLANS_PER_HOUR
+//	                       AI plans allowed per hour for all users together
+//	                       (default 60; at most 2 run at once)
 package main
 
 import (
@@ -47,6 +50,9 @@ Environment:
   STATIC_DIR             directory of the built web app (default ../web/dist)
   ANTHROPIC_API_KEY      with FIRST_GOOD_FILE_MODEL, enables AI plans
   FIRST_GOOD_FILE_MODEL  model used for AI plans
+  FIRST_GOOD_FILE_AI_PLANS_PER_HOUR
+                         AI plans allowed per hour for all users together
+                         (default 60, at most 3600; at most 2 run at once)
 `
 
 func main() {
@@ -85,6 +91,8 @@ type config struct {
 	StaticDir string
 	APIKey    string
 	Model     string
+	// AIPlansPerHour caps AI plans for all users together.
+	AIPlansPerHour int
 }
 
 func loadConfig(getenv func(string) string) (config, error) {
@@ -94,6 +102,8 @@ func loadConfig(getenv func(string) string) (config, error) {
 		StaticDir: "../web/dist",
 		APIKey:    strings.TrimSpace(getenv("ANTHROPIC_API_KEY")),
 		Model:     strings.TrimSpace(getenv("FIRST_GOOD_FILE_MODEL")),
+
+		AIPlansPerHour: api.DefaultAIPlansPerHour,
 	}
 	if p := strings.TrimSpace(getenv("PORT")); p != "" {
 		n, err := strconv.Atoi(p)
@@ -104,6 +114,14 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if d := strings.TrimSpace(getenv("STATIC_DIR")); d != "" {
 		c.StaticDir = d
+	}
+	if v := strings.TrimSpace(getenv("FIRST_GOOD_FILE_AI_PLANS_PER_HOUR")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > api.MaxAIPlansPerHour {
+			return config{}, fmt.Errorf("FIRST_GOOD_FILE_AI_PLANS_PER_HOUR must be a whole number from 1 to %d, got %q",
+				api.MaxAIPlansPerHour, v)
+		}
+		c.AIPlansPerHour = n
 	}
 	return c, nil
 }
@@ -142,7 +160,8 @@ func serveOn(ctx context.Context, ln net.Listener, cfg config, logger *slog.Logg
 	var pl api.Planner
 	if cfg.aiEnabled() {
 		pl = planner.NewAnthropic(cfg.APIKey, cfg.Model)
-		logger.Info("AI plans enabled", "model", cfg.Model)
+		logger.Info("AI plans enabled", "model", cfg.Model, "plans_per_hour", cfg.AIPlansPerHour,
+			"at_once", api.MaxAIInFlight)
 	} else {
 		logger.Info("AI plans disabled; set ANTHROPIC_API_KEY and FIRST_GOOD_FILE_MODEL to enable them")
 	}
@@ -151,7 +170,8 @@ func serveOn(ctx context.Context, ln net.Listener, cfg config, logger *slog.Logg
 	}
 
 	srv := &http.Server{
-		Handler:           api.New(api.Config{StaticDir: cfg.StaticDir, Planner: pl, Logger: logger}),
+		Handler: api.New(api.Config{StaticDir: cfg.StaticDir, Planner: pl,
+			AIPlansPerHour: cfg.AIPlansPerHour, Logger: logger}),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      api.AITimeout + 30*time.Second,

@@ -4,14 +4,15 @@ import {
   type ComponentContext,
 } from "@json-render/react";
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { CloseIcon, PencilIcon } from "../components/icons";
+import { CloseIcon, PencilIcon, UndoIcon } from "../components/icons";
 import {
   EditRowParams,
+  RevertRowParams,
   ShowMoreParams,
   reviewCatalog,
   type ReviewCatalog,
 } from "./catalog";
-import { withMoreRows, withRowEdit } from "./model";
+import { withMoreRows, withoutRowEdit, withRowEdit } from "./model";
 
 /**
  * The registry: React implementations for every catalog component plus the
@@ -94,6 +95,9 @@ function SummaryView({ props }: Ctx<"Summary">) {
       </div>
       <p className="summary-foot">
         {formatCount(props.rows)} data row{props.rows === 1 ? "" : "s"}
+        {props.blankRows > 0
+          ? ` · ${formatCount(props.blankRows)} blank row${props.blankRows === 1 ? "" : "s"} skipped`
+          : ""}
         {props.edited > 0 ? ` · ${props.edited} edited` : ""}
       </p>
       <p className="sr-only" aria-live="polite" aria-atomic="true">
@@ -291,20 +295,39 @@ function RowEditorView({ props, bindings, emit }: Ctx<"RowEditor">) {
     setOpen(false);
   };
 
+  const revert = () => {
+    setOpen(false);
+    emit("revert");
+  };
+
   return (
     <>
-      <button
-        ref={toggleRef}
-        type="button"
-        className="btn btn-ghost btn-sm row-edit-toggle"
-        aria-expanded={open}
-        aria-controls={open ? formId : undefined}
-        onClick={open ? cancel : openEditor}
-      >
-        {open ? <CloseIcon /> : <PencilIcon />}
-        {open ? "Close" : "Edit"}
-        <span className="sr-only"> row {props.row}</span>
-      </button>
+      <div className="row-actions">
+        {props.edited && !open ? (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm row-revert"
+            title="Drop the edits and judge this row on the file's values again"
+            onClick={revert}
+          >
+            <UndoIcon />
+            Revert
+            <span className="sr-only"> row {props.row}</span>
+          </button>
+        ) : null}
+        <button
+          ref={toggleRef}
+          type="button"
+          className="btn btn-ghost btn-sm row-edit-toggle"
+          aria-expanded={open}
+          aria-controls={open ? formId : undefined}
+          onClick={open ? cancel : openEditor}
+        >
+          {open ? <CloseIcon /> : <PencilIcon />}
+          {open ? "Close" : "Edit"}
+          <span className="sr-only"> row {props.row}</span>
+        </button>
+      </div>
       {open ? (
         <form
           id={formId}
@@ -397,6 +420,14 @@ export const { registry, handlers } = defineRegistry(reviewCatalog, {
         return;
       }
       setState((previous) => withRowEdit(previous, edit.data));
+    },
+    revert_row: async (params, setState) => {
+      const parsed = RevertRowParams.safeParse(params);
+      if (!parsed.success) {
+        console.warn("revert_row: ignored invalid params", parsed.error.issues);
+        return;
+      }
+      setState((previous) => withoutRowEdit(previous, parsed.data.row));
     },
     show_more: async (params, setState) => {
       const parsed = ShowMoreParams.safeParse(params);

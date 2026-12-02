@@ -6,6 +6,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
+use first_good_file_engine::limits::MAX_WHOLE_NUMBER;
 use serde_json::{Value, json};
 
 /// xorshift64*: small, deterministic and dependency-free.
@@ -215,6 +216,7 @@ fn check_invariants(result: &Value, count: usize, placement: &str) {
                 .expect("accepted pack");
             let units = normalized["units"].as_u64().expect("accepted units");
             assert!(pack >= 1);
+            assert!(units <= MAX_WHOLE_NUMBER);
             assert_eq!(u128::from(units), u128::from(cases) * u128::from(pack));
             total += u128::from(units);
         } else {
@@ -223,11 +225,11 @@ fn check_invariants(result: &Value, count: usize, placement: &str) {
         }
     }
     match u64::try_from(total) {
-        Ok(sum) => {
+        Ok(sum) if sum <= MAX_WHOLE_NUMBER => {
             assert_eq!(result["total_units"], sum);
             assert_eq!(result["total_units_overflow"], false);
         }
-        Err(_) => {
+        _ => {
             assert_eq!(result["total_units"], Value::Null);
             assert_eq!(result["total_units_overflow"], true);
         }

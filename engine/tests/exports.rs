@@ -102,13 +102,76 @@ fn cells_with_commas_quotes_and_line_breaks_are_quoted() {
 }
 
 #[test]
-fn original_text_is_exported_as_is() {
-    let csv = table(&[[" SKU-7 ", " 2.5 ", "=1+1"]]);
+fn original_text_is_exported_as_typed() {
+    let csv = table(&[[" SKU-7 ", " 2.5 ", "-1"]]);
     let steps = recipe(BINDINGS, json!([strip("SKU-"), multiply()]));
     assert_eq!(
         exported(&csv, &steps, "", "rejected"),
         "row,sku,cases,units_per_case,reason\n\
-         2, SKU-7 , 2.5 ,=1+1,cases must be a whole number of 0 or more; units per case must be a whole number of 1 or more\n"
+         2, SKU-7 , 2.5 ,-1,cases must be a whole number of 0 or more; units per case must be a whole number of 1 or more\n"
+    );
+}
+
+#[test]
+fn formula_skus_stay_out_of_the_feed_and_rejected_cells_open_as_text() {
+    let csv = table(&[
+        ["=HYPERLINK(\"http://example.test\",\"open\")", "1", "1"],
+        ["@SUM(1+1)", "1", "1"],
+        ["OK-1", "=2*3", "-1+2"],
+        ["\t=1+1", "-1", "+3"],
+        [" +44 100", " =1", "\rx"],
+        ["OK-2", "2", "3"],
+    ]);
+    let steps = recipe(BINDINGS, json!([multiply()]));
+    assert_eq!(
+        exported(&csv, &steps, "", "accepted"),
+        "sku,cases,units_per_case,units\nOK-2,2,3,6\n"
+    );
+    assert_eq!(
+        exported(&csv, &steps, "", "rejected"),
+        "row,sku,cases,units_per_case,reason\n\
+         2,\"'=HYPERLINK(\"\"http://example.test\"\",\"\"open\"\")\",1,1,\"SKU starts with \"\"=\"\", which spreadsheets run as a formula\"\n\
+         3,'@SUM(1+1),1,1,\"SKU starts with \"\"@\"\", which spreadsheets run as a formula\"\n\
+         4,OK-1,'=2*3,'-1+2,cases must be a whole number of 0 or more; units per case must be a whole number of 1 or more\n\
+         5,'\t=1+1,-1,+3,\"SKU starts with \"\"=\"\", which spreadsheets run as a formula; cases must be a whole number of 0 or more; units per case must be a whole number of 1 or more\"\n\
+         6,' +44 100,' =1,\"'\rx\",\"SKU starts with \"\"+\"\", which spreadsheets run as a formula; cases must be a whole number of 0 or more; units per case must be a whole number of 1 or more\"\n"
+    );
+}
+
+#[test]
+fn plain_numbers_and_ordinary_text_are_never_prefixed() {
+    let csv = table(&[
+        ["SKU-1", "1", "1"],
+        ["1-2-3", "2", "3"],
+        ["a=b", "3", "4"],
+        ["-5", "1", "1"],
+        ["x", "-0.5", "+.5"],
+        ["y", "-12", "-"],
+    ]);
+    let steps = recipe(BINDINGS, json!([multiply()]));
+    assert_eq!(
+        exported(&csv, &steps, "", "accepted"),
+        "sku,cases,units_per_case,units\nSKU-1,1,1,1\n1-2-3,2,3,6\na=b,3,4,12\n-5,1,1,1\n"
+    );
+    let rejected = records(&exported(&csv, &steps, "", "rejected"));
+    let cells: Vec<[&str; 3]> = rejected
+        .iter()
+        .map(|record| [record[1].as_str(), record[2].as_str(), record[3].as_str()])
+        .collect();
+    assert_eq!(cells, [["x", "-0.5", "+.5"], ["y", "-12", "'-"]]);
+}
+
+#[test]
+fn exports_are_comma_separated_whatever_the_upload_used() {
+    let csv = "SKU;Cases;Pack\nA;2;3\nB;x;1\n";
+    let steps = recipe(BINDINGS, json!([multiply()]));
+    assert_eq!(
+        exported(csv, &steps, "", "accepted"),
+        "sku,cases,units_per_case,units\nA,2,3,6\n"
+    );
+    assert_eq!(
+        exported(csv, &steps, "", "rejected"),
+        "row,sku,cases,units_per_case,reason\n3,B,x,1,cases must be a whole number of 0 or more\n"
     );
 }
 
@@ -157,8 +220,8 @@ fn exports_report_input_errors_like_process() {
         "binding sku names \"SKU\"",
     );
     assert_error(
-        &export("a,b\n1\n", DEMO_RECIPE, "{}", "rejected"),
+        &export("a,b\n\"1\n", DEMO_RECIPE, "{}", "rejected"),
         "invalid_csv",
-        "row 2 has 1 cell",
+        "row 2 opens a quoted cell that is never closed",
     );
 }

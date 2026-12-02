@@ -18,6 +18,8 @@ struct InspectResponse<'a> {
     ok: bool,
     headers: &'a [String],
     rows: usize,
+    blank_rows: usize,
+    delimiter: char,
     suggested: Suggested,
 }
 
@@ -33,6 +35,7 @@ struct ProcessResponse<'a> {
     total_units_overflow: bool,
     order: RowOrder,
     edited: &'a [usize],
+    blank_rows: usize,
 }
 
 #[derive(Serialize)]
@@ -66,6 +69,8 @@ fn inspect_json(csv: &str) -> Result<String, EngineError> {
         ok: true,
         headers: table.headers(),
         rows: table.row_count(),
+        blank_rows: table.blank_rows(),
+        delimiter: table.delimiter(),
         suggested: inspect::suggest(table.headers()),
     }))
 }
@@ -84,6 +89,7 @@ fn process_json(csv: &str, recipe: &str, edits: &str) -> Result<String, EngineEr
         total_units_overflow: judgement.total_units_overflow,
         order: judgement.order,
         edited: &judgement.edited,
+        blank_rows: run.table.blank_rows(),
     }))
 }
 
@@ -111,7 +117,7 @@ impl Run {
         let table = Table::parse(csv)?;
         let recipe = Recipe::from_json(recipe)?;
         let columns = recipe.bindings().resolve(table.headers())?;
-        let edits = Edits::parse(edits, table.row_count())?;
+        let edits = Edits::parse(edits, &table)?;
         let judgement = process::judge(&table, columns, recipe.steps(), &edits);
         Ok(Self {
             table,

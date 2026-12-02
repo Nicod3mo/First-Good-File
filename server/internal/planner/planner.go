@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -26,8 +27,10 @@ import (
 )
 
 // MaxTokens caps the model's answer, thinking included. Plans are tiny; the
-// cap only has to leave room for the model to think before answering.
-const MaxTokens = 16000
+// cap leaves room for the model to think before answering, and stays within
+// the SDK's limit for non-streaming requests to every model (8192 for some
+// older models; a larger cap makes the SDK refuse the request).
+const MaxTokens = 8192
 
 // SystemPrompt explains the task and the answer format. It is fixed text and
 // carries nothing from the file or the request.
@@ -58,7 +61,7 @@ var operations = []Operation{
 		Op:      grammar.OpStripPrefix,
 		Example: grammar.StripPrefix("SKU-"),
 		Rules: `Removes prefix from the start of each SKU that begins with it. field is always "sku". ` +
-			`prefix is 1 to 32 printable ASCII characters with no spaces and is case-sensitive. May be used more than once.`,
+			`prefix is 1 to 32 printable characters with no spaces and is case-sensitive. May be used more than once.`,
 	},
 	{
 		Op:      grammar.OpMultiply,
@@ -232,6 +235,9 @@ func ParsePlan(text string) (Preview, error) {
 	return Preview{Instructions: lines, Steps: steps}, nil
 }
 
+// upstream turns an error from the SDK into an UpstreamError whose message
+// says what went wrong: an API error status, a timeout, a cancelled request,
+// a network failure, or a problem inside the SDK itself.
 func upstream(err error) error {
 	var apiErr *anthropic.Error
 	switch {
@@ -252,9 +258,16 @@ func upstream(err error) error {
 		return &UpstreamError{Message: msg, Err: err}
 	case errors.Is(err, context.DeadlineExceeded):
 		return &UpstreamError{Message: "The model API did not answer in time.", Err: err}
-	default:
+	case errors.Is(err, context.Canceled):
+		return &UpstreamError{Message: "The plan request was cancelled before the model answered.", Err: err}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
 		return &UpstreamError{Message: "Could not reach the model API.", Err: err}
 	}
+	// The SDK refused the request before sending it, or could not read the
+	// answer; its message says why.
+	return &UpstreamError{Message: "The model request failed: " + clip(err.Error(), 200), Err: err}
 }
 
 func clip(s string, n int) string {

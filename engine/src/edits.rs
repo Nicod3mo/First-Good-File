@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::error::{EngineError, ErrorCode};
 use crate::limits::{MAX_CELL_CHARS, MAX_EDITS_BYTES};
+use crate::table::Table;
 
 /// Replacement text for some of one row's bound cells.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -34,9 +35,9 @@ pub(crate) struct Edits {
 }
 
 impl Edits {
-    /// Parses `{"<row>":{"sku"|"cases"|"units_per_case":"text"}}` for a CSV
-    /// with `data_rows` data rows. Empty text and `null` mean no edits.
-    pub(crate) fn parse(text: &str, data_rows: usize) -> Result<Self, EngineError> {
+    /// Parses `{"<row>":{"sku"|"cases"|"units_per_case":"text"}}` for the
+    /// data rows of `table`. Empty text and `null` mean no edits.
+    pub(crate) fn parse(text: &str, table: &Table) -> Result<Self, EngineError> {
         if text.len() > MAX_EDITS_BYTES {
             return Err(EngineError::new(
                 ErrorCode::TooLarge,
@@ -57,16 +58,19 @@ impl Edits {
                 ))
             })?;
 
-        let last_row = data_rows.saturating_add(1);
         let mut rows = BTreeMap::new();
         for (key, edit) in parsed.unwrap_or_default() {
             let row = row_number(&key)
                 .ok_or_else(|| invalid(format!("edit key {key:?} is not a row number")))?;
-            if row < 2 || row > last_row {
-                return Err(invalid(if data_rows == 0 {
-                    format!("there is an edit for row {row}, but the CSV has no data rows")
-                } else {
-                    format!("there is an edit for row {row}, but the data rows are 2 to {last_row}")
+            if !table.has_row(row) {
+                return Err(invalid(match table.row_span() {
+                    None => {
+                        format!("there is an edit for row {row}, but the CSV has no data rows")
+                    }
+                    Some((first, last)) if row < first || row > last => format!(
+                        "there is an edit for row {row}, but the data rows are {first} to {last}"
+                    ),
+                    Some(_) => format!("there is an edit for row {row}, but row {row} is blank"),
                 }));
             }
             let fields = [

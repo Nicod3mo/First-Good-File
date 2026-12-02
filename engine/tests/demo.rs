@@ -162,6 +162,8 @@ fn inspect_reads_the_demo_headers_and_suggests_the_default_bindings() {
             "ok": true,
             "headers": ["Item Code", "Description", "Cases", "Pack Size", "Warehouse"],
             "rows": 6,
+            "blank_rows": 0,
+            "delimiter": ",",
             "suggested": { "sku": "Item Code", "cases": "Cases", "units_per_case": "Pack Size" },
         })
     );

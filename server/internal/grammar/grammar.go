@@ -70,7 +70,7 @@ var forms = []Form{
 	{
 		Form:        "strip <prefix> from SKU",
 		Example:     "strip SKU- from SKU",
-		Description: "Removes <prefix> from the start of each SKU that has it. The prefix is one word, keeps its case and may be quoted.",
+		Description: "Removes <prefix> from the start of each SKU that has it. The prefix is one word with no spaces and keeps its case; quotes around it are optional.",
 	},
 	{
 		Form:        "multiply cases by units per case",
@@ -192,16 +192,32 @@ func Name(op string) string {
 	return op
 }
 
+// quotePairs are the quotes a prefix may be wrapped in on an instruction line.
+var quotePairs = [][2]string{{`"`, `"`}, {"'", "'"}, {"\u201c", "\u201d"}, {"\u2018", "\u2019"}}
+
 // unquote removes one pair of matching quotes around a prefix, so that
 // `strip "SKU-" from SKU` means the same as `strip SKU- from SKU`. Recipes
-// never hold quote-wrapped prefixes, so canonical lines still round-trip.
+// never hold quote-wrapped prefixes (see Quoted), so canonical lines still
+// round-trip.
 func unquote(s string) string {
-	for _, q := range [][2]string{{`"`, `"`}, {"'", "'"}, {"\u201c", "\u201d"}, {"\u2018", "\u2019"}} {
+	for _, q := range quotePairs {
 		if len(s) > len(q[0])+len(q[1]) && strings.HasPrefix(s, q[0]) && strings.HasSuffix(s, q[1]) {
 			return s[len(q[0]) : len(s)-len(q[1])]
 		}
 	}
 	return s
+}
+
+// Quoted reports whether s starts and ends with a pair of quotes that an
+// instruction line would remove, or is just such a pair. A prefix like that
+// could not be written as an instruction that parses back to it.
+func Quoted(s string) bool {
+	for _, q := range quotePairs {
+		if len(s) >= len(q[0])+len(q[1]) && strings.HasPrefix(s, q[0]) && strings.HasSuffix(s, q[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func eq(word, want string) bool { return strings.EqualFold(word, want) }

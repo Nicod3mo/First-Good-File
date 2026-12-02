@@ -34,6 +34,7 @@ mod api;
 mod edits;
 mod error;
 mod export;
+mod formula;
 mod inspect;
 pub mod limits;
 mod process;

@@ -9,36 +9,108 @@ use serde_json::{Value, json};
 const DEMO_HEADER: &str = "Item Code,Description,Cases,Pack Size,Warehouse\n";
 
 #[test]
-fn rows_with_the_wrong_number_of_cells_are_invalid_csv() {
-    assert_error(
-        &inspect("a,b,c\n1,2,3\n4,5\n"),
-        "invalid_csv",
-        "row 3 has 2 cells but the header row has 3 cells",
+fn rows_with_the_wrong_number_of_cells_are_rejected_with_a_reason() {
+    // One stray row (a footer, an unquoted comma) must not sink the file:
+    // it is rejected and explained, and every other row is judged.
+    let steps = recipe(["a", "b", "c"], json!([multiply()]));
+    let csv = "a,b,c\n1,2,3\n4,5\n6,7,8,9\nTotal,42\n";
+    assert_eq!(inspect(csv)["rows"], 4);
+    let result = processed(csv, &steps, "");
+    assert_eq!(disposition(&result, 2), "accepted");
+    assert_eq!(
+        reasons(&result, 3),
+        [
+            "the row has 2 cells but the header row has 3 cells",
+            "units per case is missing"
+        ]
     );
-    assert_error(
-        &inspect("a,b,c\n1,2,3,4\n"),
-        "invalid_csv",
-        "row 2 has 4 cells but the header row has 3 cells",
+    assert_eq!(
+        reasons(&result, 4),
+        ["the row has 4 cells but the header row has 3 cells"]
     );
-    assert_error(
-        &inspect("a,b\nx\n"),
-        "invalid_csv",
-        "row 2 has 1 cell but the header row has 2 cells",
+    assert_eq!(
+        reasons(&result, 5),
+        [
+            "the row has 2 cells but the header row has 3 cells",
+            "units per case is missing"
+        ]
     );
-    assert_error(
-        &process(&format!("{DEMO_HEADER}A,b,1,2\n"), DEMO_RECIPE, ""),
-        "invalid_csv",
-        "row 2 has 4 cells",
+    assert_eq!(result["accepted"], 1);
+    assert_eq!(result["total_units"], 6);
+
+    let demo_row = processed(
+        &format!("{DEMO_HEADER}SKU-9,Oat milk, 1L,2,6,North\n"),
+        DEMO_RECIPE,
+        "",
+    );
+    assert_eq!(
+        reasons(&demo_row, 2)[0],
+        "the row has 6 cells but the header row has 5 cells"
     );
 }
 
 #[test]
+fn an_edit_fixes_a_row_that_does_not_line_up() {
+    // The edit form shows the row's three values; applying it means the
+    // analyst has checked them, so the row is judged on its values alone.
+    let steps = recipe(["a", "b", "c"], json!([multiply()]));
+    let csv = "a,b,c\n1,2,3\n4,5\n6,7,8,9\n";
+    let result = processed(csv, &steps, r#"{"3":{"units_per_case":"2"}}"#);
+    assert_eq!(disposition(&result, 3), "accepted");
+    assert_eq!(result["total_units"], 16);
+    // Rows without an edit are still held to the header row.
+    assert_eq!(
+        reasons(&result, 4),
+        ["the row has 4 cells but the header row has 3 cells"]
+    );
+    let checked = processed(csv, &steps, r#"{"4":{"sku":"6"}}"#);
+    assert_eq!(disposition(&checked, 4), "accepted");
+}
+
+#[test]
+fn extra_cells_that_are_blank_are_ignored() {
+    let steps = recipe(["a", "b", "c"], json!([multiply()]));
+    let result = processed("a,b,c\n1,2,3,\n4,5,6, ,\n", &steps, "");
+    assert_eq!(result["accepted"], 2);
+    assert_eq!(result["total_units"], 36);
+}
+
+#[test]
 fn an_unterminated_quote_swallows_the_rest_of_the_file_and_is_reported() {
-    let csv = "SKU,Cases,Pack\n\"SKU-1,2,6\nSKU-2,3,4\n";
+    let csv = "SKU,Cases,Pack\nSKU-1,2,6\n\"SKU-2,3,4\nSKU-3,1,1\n";
     assert_error(
         &inspect(csv),
         "invalid_csv",
-        "row 2 has 1 cell but the header row has 3 cells",
+        "row 3 opens a quoted cell that is never closed",
+    );
+    // A quote inside an unquoted cell is an ordinary character.
+    let inches = "SKU,Cases,Pack\nTV 55\" screen,1,1\n";
+    assert_eq!(inspect(inches)["rows"], 1);
+}
+
+#[test]
+fn an_unterminated_quote_is_reported_even_when_the_swallowed_text_is_long() {
+    // The open cell holds the rest of the file, far over the cell limit;
+    // the stray quote is the cause, so that is what the error names.
+    let mut csv = String::from("SKU,Cases,Pack\nA,1,1\n\r\n\"B,2,2\n");
+    for index in 0..200 {
+        csv.push_str(&format!("SKU-{index},1,1\n"));
+    }
+    assert_error(
+        &inspect(&csv),
+        "invalid_csv",
+        "row 4 opens a quoted cell that is never closed",
+    );
+    assert_error(
+        &inspect("SKU,\"Cases,Pack\nA,1,1\n"),
+        "invalid_csv",
+        "row 1 opens a quoted cell that is never closed",
+    );
+    // A closed quoted cell with line breaks keeps the later rows' numbers.
+    assert_error(
+        &inspect("SKU,Cases,Pack\n\"A\nB\",1,1\nC,\"2\n"),
+        "invalid_csv",
+        "row 3 opens a quoted cell that is never closed",
     );
 }
 
@@ -85,12 +157,15 @@ fn quoted_cells_may_hold_commas_quotes_and_line_breaks() {
 }
 
 #[test]
-fn blank_lines_are_skipped_and_rows_are_numbered_by_record() {
+fn empty_lines_are_skipped_but_still_count_as_spreadsheet_rows() {
+    // A spreadsheet shows each empty line as an empty row, so row numbers
+    // must count them for a rejection to point at the right row.
     let csv = "SKU,Cases,Pack\n\nA,1,1\n\n\nB,1,2\n\n";
     assert_eq!(inspect(csv)["rows"], 2);
     let result = processed(csv, &recipe(BINDINGS, json!([multiply()])), "");
-    assert_eq!(normalized_sku(&result, 2), "A");
-    assert_eq!(normalized_sku(&result, 3), "B");
+    assert_eq!(row_numbers(&result), [3, 6]);
+    assert_eq!(normalized_sku(&result, 3), "A");
+    assert_eq!(normalized_sku(&result, 6), "B");
 }
 
 fn demo() -> Value {
@@ -361,7 +436,7 @@ fn empty_text_null_and_empty_objects_mean_no_edits() {
 
 #[test]
 fn problems_are_reported_in_a_fixed_order() {
-    let (bad_csv, bad_recipe, bad_edits) = ("a,b\n1\n", "{", "[");
+    let (bad_csv, bad_recipe, bad_edits) = ("a,b\n\"1\n", "{", "[");
     let unknown = recipe(["SKU", "Cases", "Pack Size"], demo_steps());
     assert_error(
         &process(bad_csv, bad_recipe, bad_edits),
@@ -404,6 +479,7 @@ fn successful_envelopes_have_the_documented_fields_in_order() {
         "\"total_units_overflow\":",
         "\"order\":",
         "\"edited\":",
+        "\"blank_rows\":",
     ];
     let positions: Vec<usize> = keys
         .iter()

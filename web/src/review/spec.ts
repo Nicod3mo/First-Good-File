@@ -62,6 +62,7 @@ export function buildReviewSpec(result: ProcessResult, context: BuildContext): S
       props: {
         row: row.row,
         current: { ...row.original },
+        edited: isEdited,
         sku: { $bindState: draftPath(row.row, "sku") },
         cases: { $bindState: draftPath(row.row, "cases") },
         unitsPerCase: { $bindState: draftPath(row.row, "units_per_case") },
@@ -77,6 +78,7 @@ export function buildReviewSpec(result: ProcessResult, context: BuildContext): S
             units_per_case: { $state: draftPath(row.row, "units_per_case") },
           },
         },
+        revert: { action: "revert_row", params: { row: row.row } },
       },
     };
     drafts[`r${row.row}`] = { ...row.original };
@@ -133,6 +135,7 @@ export function buildReviewSpec(result: ProcessResult, context: BuildContext): S
       totalUnits: result.total_units,
       unitsOverflow: result.total_units_overflow,
       rows: result.rows.length,
+      blankRows: result.blank_rows,
       edited: result.edited.length,
     },
     children: [],

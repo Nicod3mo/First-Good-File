@@ -6,7 +6,10 @@ import { Panel } from "./Panel";
 
 interface AiPanelProps {
   disabled: boolean;
+  /** A plan is being requested. */
   busy: boolean;
+  /** The previewed plan is being compiled into the recipe. */
+  applying: boolean;
   preview: AiPreview | null;
   error: ApiError | null;
   onPreview: (instruction: string) => void;
@@ -18,9 +21,9 @@ interface AiPanelProps {
  * Free-form instruction box, rendered only when the server reports
  * `capabilities.ai` (a private installation with a model configured).
  */
-export function AiPanel({ disabled, busy, preview, error, onPreview, onApply, onDiscard }: AiPanelProps) {
+export function AiPanel({ disabled, busy, applying, preview, error, onPreview, onApply, onDiscard }: AiPanelProps) {
   const [instruction, setInstruction] = useState("");
-  const canPreview = !disabled && !busy && instruction.trim().length > 0;
+  const canPreview = !disabled && !busy && !applying && instruction.trim().length > 0;
 
   return (
     <Panel
@@ -73,10 +76,22 @@ export function AiPanel({ disabled, busy, preview, error, onPreview, onApply, on
             ))}
           </ol>
           <div className="button-row">
-            <button type="button" id="ai-apply" className="btn btn-primary" onClick={onApply} disabled={busy}>
-              Apply plan
+            <button
+              type="button"
+              id="ai-apply"
+              className="btn btn-primary"
+              onClick={onApply}
+              disabled={disabled || busy || applying}
+            >
+              {applying ? "Applying…" : "Apply plan"}
             </button>
-            <button type="button" id="ai-discard" className="btn btn-ghost" onClick={onDiscard}>
+            <button
+              type="button"
+              id="ai-discard"
+              className="btn btn-ghost"
+              onClick={onDiscard}
+              disabled={applying}
+            >
               Discard
             </button>
           </div>

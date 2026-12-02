@@ -130,5 +130,6 @@ status="$(request GET /)"
 expect_status "$status" 200 "GET /"
 has '<div id="root">' "GET /"
 has_header X-Content-Type-Options nosniff "GET /"
+has_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval';" "GET /"
 
-echo "smoke: ok $base (healthz, capabilities ai=$expect_ai, demo 6 rows, instructions 4 steps, unknown instruction 422 with supported forms, recipe validation, app shell)"
+echo "smoke: ok $base (healthz, capabilities ai=$expect_ai, demo 6 rows, instructions 4 steps, unknown instruction 422 with supported forms, recipe validation, app shell with CSP)"

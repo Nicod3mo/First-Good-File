@@ -220,3 +220,19 @@ func TestServeAnswersAndShutsDown(t *testing.T) {
 		})
 	}
 }
+
+func TestAIPlansPerHourSetting(t *testing.T) {
+	c, err := loadConfig(env(nil))
+	if err != nil || c.AIPlansPerHour != api.DefaultAIPlansPerHour {
+		t.Errorf("default: %d, %v", c.AIPlansPerHour, err)
+	}
+	c, err = loadConfig(env(map[string]string{"FIRST_GOOD_FILE_AI_PLANS_PER_HOUR": " 120 "}))
+	if err != nil || c.AIPlansPerHour != 120 {
+		t.Errorf("120: %d, %v", c.AIPlansPerHour, err)
+	}
+	for _, v := range []string{"0", "-5", "abc", "1.5", "3601"} {
+		if _, err := loadConfig(env(map[string]string{"FIRST_GOOD_FILE_AI_PLANS_PER_HOUR": v})); err == nil {
+			t.Errorf("FIRST_GOOD_FILE_AI_PLANS_PER_HOUR=%q accepted", v)
+		}
+	}
+}

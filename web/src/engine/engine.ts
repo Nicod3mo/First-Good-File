@@ -32,6 +32,9 @@ const InspectSchema = z.object({
   ok: z.literal(true),
   headers: z.array(z.string()),
   rows: z.number().int().nonnegative(),
+  blank_rows: z.number().int().nonnegative().default(0),
+  /** The separator the engine found: ",", ";" or a tab. */
+  delimiter: z.string().default(","),
   suggested: z
     .object({
       sku: OptionalHeader,
@@ -75,6 +78,7 @@ const ProcessSchema = z.object({
   total_units_overflow: z.boolean().default(false),
   order: z.enum(["rejected_first", "rejected_last", "file"]),
   edited: z.array(z.number().int()),
+  blank_rows: z.number().int().nonnegative().default(0),
 });
 export type ProcessResult = z.infer<typeof ProcessSchema>;
 

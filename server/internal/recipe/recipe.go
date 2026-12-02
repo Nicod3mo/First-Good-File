@@ -15,6 +15,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Nicod3mo/First-Good-File/server/internal/grammar"
@@ -200,7 +201,7 @@ func rephrase(se *StepError, parsed []grammar.Line) error {
 	case KindCount:
 		msg = fmt.Sprintf("Line %d: at most %d instructions are allowed.", l.Number, MaxInstructions)
 	case KindPrefix:
-		msg = fmt.Sprintf("Line %d: the prefix in %q must be 1 to %d printable ASCII characters with no spaces.",
+		msg = fmt.Sprintf("Line %d: the prefix in %q must be 1 to %d printable characters with no spaces.",
 			l.Number, l.Text, MaxPrefixChars)
 	case KindRepeated:
 		msg = fmt.Sprintf("Line %d: %q repeats line %d; %q can be used only once.",
@@ -276,20 +277,39 @@ func ParseBindings(raw json.RawMessage) (Bindings, error) {
 	return Bindings{SKU: vals[0], Cases: vals[1], UnitsPerCase: vals[2]}, nil
 }
 
-// CheckHeaders reports the first binding that is not one of headers. An empty
-// headers list means the file is not known yet, so nothing is checked.
+// CheckHeaders reports the first binding that is not exactly one of headers:
+// a name that no column has, or one that heads more than one column (the
+// engine could not tell which to read). An empty headers list means the file
+// is not known yet, so nothing is checked.
 func CheckHeaders(b Bindings, headers []string) error {
 	if len(headers) == 0 {
 		return nil
 	}
 	for i, v := range b.values() {
-		if !slices.Contains(headers, v) {
-			key := bindingKeys[i].key
+		key := bindingKeys[i].key
+		var columns []int
+		for j, h := range headers {
+			if h == v {
+				columns = append(columns, j+1)
+			}
+		}
+		switch len(columns) {
+		case 1:
+			continue
+		case 0:
 			return &Error{
 				Code:    CodeUnknownHeader,
 				Message: fmt.Sprintf("Binding %q names %q, which is not a header in this file.", key, v),
 				Path:    "bindings." + key,
 				Header:  v,
+			}
+		default:
+			return &Error{
+				Code: CodeUnknownHeader,
+				Message: fmt.Sprintf("Binding %q names %q, which heads more than one column (columns %d and %d); "+
+					"rename one of them so the binding is unambiguous.", key, v, columns[0], columns[1]),
+				Path:   "bindings." + key,
+				Header: v,
 			}
 		}
 	}
@@ -353,8 +373,8 @@ func DecodeStep(raw json.RawMessage, index int) (grammar.Step, error) {
 }
 
 // CheckSteps applies the step rules: 1 to MaxSteps steps; strip_prefix
-// (field "sku", prefix of 1 to MaxPrefixChars printable ASCII characters
-// without spaces; may repeat); multiply (cases × units_per_case into units),
+// (field "sku", prefix of 1 to MaxPrefixChars printable characters without
+// spaces; may repeat); multiply (cases × units_per_case into units),
 // reject_duplicates (field "sku") and order (rejected "first" or "last") at
 // most once each; order last. Violations are reported as *StepError.
 func CheckSteps(steps []grammar.Step) error {
@@ -400,7 +420,7 @@ func checkStep(i int, s grammar.Step) error {
 		}
 		if !validPrefix(s.Prefix) {
 			return &StepError{Kind: KindPrefix, Index: i, Path: at + ".prefix", Message: fmt.Sprintf(
-				"Step %d (strip_prefix): \"prefix\" must be 1 to %d printable ASCII characters, with no spaces or surrounding quotes (got %q).",
+				"Step %d (strip_prefix): \"prefix\" must be 1 to %d printable characters, with no spaces or surrounding quotes (got %q).",
 				i+1, MaxPrefixChars, s.Prefix)}
 		}
 		canonical = grammar.StripPrefix(s.Prefix)
@@ -436,18 +456,17 @@ func checkStep(i int, s grammar.Step) error {
 }
 
 // validPrefix reports whether p is 1 to MaxPrefixChars characters, each a
-// printable ASCII character other than space (0x21-0x7E), and not wrapped in
-// a pair of quotes. This keeps every valid step expressible as a one-word
-// "strip <prefix> from SKU" line that parses back to the same step.
+// printable character of any script other than a space, and not wrapped in a
+// pair of quotes. This keeps every valid step expressible as a one-word
+// "strip <prefix> from SKU" line that parses back to the same step. (The
+// engine also accepts plain spaces inside a prefix; this check is stricter.)
 func validPrefix(p string) bool {
-	if len(p) == 0 || len(p) > MaxPrefixChars {
+	n := utf8.RuneCountInString(p)
+	if n == 0 || n > MaxPrefixChars || !utf8.ValidString(p) || grammar.Quoted(p) {
 		return false
 	}
-	if len(p) >= 2 && (p[0] == '"' || p[0] == '\'') && p[len(p)-1] == p[0] {
-		return false
-	}
-	for i := 0; i < len(p); i++ {
-		if p[i] < 0x21 || p[i] > 0x7e {
+	for _, c := range p {
+		if !unicode.IsPrint(c) || unicode.IsSpace(c) {
 			return false
 		}
 	}

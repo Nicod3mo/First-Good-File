@@ -48,8 +48,9 @@ export function ExportPanel({ accepted, rejected, disabled, edited, error, onExp
         </button>
       </div>
       <p className="hint">
-        Accepted: <code>sku,cases,units_per_case,units</code> (normalized). Rejected:{" "}
-        <code>row,sku,cases,units_per_case,reason</code> (original text).
+        Accepted: <code>sku,cases,units_per_case,units</code> (normalized, exactly as the feed takes it).
+        Rejected: <code>row,sku,cases,units_per_case,reason</code> (original text, marked as UTF-8 so Excel keeps
+        accents).
       </p>
       {error ? <Callout id="export-error" title={error} /> : null}
     </Panel>

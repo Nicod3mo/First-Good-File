@@ -45,6 +45,8 @@ export const EditRowParams = z.strictObject({
 });
 export type EditRowParamsValue = z.infer<typeof EditRowParams>;
 
+export const RevertRowParams = z.strictObject({ row: RowNumber });
+
 export const ShowMoreParams = z.strictObject({ section: SectionKind });
 
 export const reviewCatalog = defineCatalog(schema, {
@@ -65,6 +67,7 @@ export const reviewCatalog = defineCatalog(schema, {
         totalUnits: z.number().nonnegative().nullable(),
         unitsOverflow: z.boolean(),
         rows: Count,
+        blankRows: Count,
         edited: Count,
       }),
       description: "Accepted and rejected counts and the total units of accepted rows.",
@@ -98,12 +101,13 @@ export const reviewCatalog = defineCatalog(schema, {
       props: z.strictObject({
         row: RowNumber,
         current: CellTexts,
+        edited: z.boolean(),
         sku: DraftText,
         cases: DraftText,
         unitsPerCase: DraftText,
       }),
       description:
-        "Inline edit control for the row's SKU, cases and units per case. Emits `save`.",
+        "Inline edit control for the row's SKU, cases and units per case. Emits `save`, and `revert` for an edited row.",
     },
     ShowMore: {
       props: z.strictObject({
@@ -119,6 +123,10 @@ export const reviewCatalog = defineCatalog(schema, {
       params: EditRowParams,
       description:
         "Override the bound cell text of one row (the uploaded file is never changed) and re-run the recipe.",
+    },
+    revert_row: {
+      params: RevertRowParams,
+      description: "Drop one row's edits so it is judged on the file's own text again.",
     },
     show_more: {
       params: ShowMoreParams,

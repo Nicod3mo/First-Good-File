@@ -11,8 +11,3 @@ export function downloadText(filename: string, text: string, type: string): void
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
-
-/** Reads a user-selected file as text without uploading it anywhere. */
-export function readFileText(file: File): Promise<string> {
-  return file.text();
-}

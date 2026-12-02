@@ -129,6 +129,7 @@ func TestParseNamesTheUnknownLineAndListsTheForms(t *testing.T) {
 func TestCanonicalRoundTrips(t *testing.T) {
 	for _, s := range []Step{
 		StripPrefix("SKU-"), StripPrefix("a.b"), StripPrefix("~!@#$%^&*()"), StripPrefix("from"),
+		StripPrefix("SKÜ-"), StripPrefix("品番-"),
 		StripPrefix(`"SKU-`), StripPrefix(`SKU-"`), StripPrefix("'"),
 		Multiply(), RejectDuplicates(), Order(RejectedFirst), Order(RejectedLast),
 	} {
@@ -191,5 +192,22 @@ func TestNameOfEachOp(t *testing.T) {
 	}
 	if Name("explode") != "explode" {
 		t.Error("Name of an unknown op should be the op itself")
+	}
+}
+
+func TestQuotedMatchesWhatAnInstructionLineUnwraps(t *testing.T) {
+	for _, s := range []string{`"SKU-"`, "'SKU-'", "\u201cSKU-\u201d", "\u2018SKU-\u2019", `""`, "''"} {
+		if !Quoted(s) {
+			t.Errorf("Quoted(%q) = false", s)
+		}
+	}
+	for _, s := range []string{"SKU-", `"SKU-`, `SKU-"`, `"`, "'", `"SKU-'`, "a\"b\"c"} {
+		if Quoted(s) {
+			t.Errorf("Quoted(%q) = true", s)
+		}
+		// What is not quoted comes back unchanged from an instruction line.
+		if got, ok := ParseLine("strip " + s + " from SKU"); !ok || got.Prefix != s {
+			t.Errorf("ParseLine(strip %s from SKU) = %+v, %v", s, got, ok)
+		}
 	}
 }

@@ -14,12 +14,16 @@ fn multiply_only() -> String {
     recipe(BINDINGS, json!([multiply()]))
 }
 
+/// 2^53 - 1: the largest whole number the browser shows exactly.
+const MAX: &str = "9007199254740991";
+
 #[test]
 fn units_overflow_rejects_the_row_instead_of_panicking() {
     let csv = table(&[
         ["A", "4294967296", "4294967296"],
-        ["B", "18446744073709551615", "1"],
-        ["C", "18446744073709551615", "2"],
+        ["B", MAX, "1"],
+        ["C", MAX, "2"],
+        ["D", "94906266", "94906267"],
     ]);
     let result = processed(&csv, &multiply_only(), "");
     assert_eq!(reasons(&result, 2), ["units overflow"]);
@@ -28,35 +32,73 @@ fn units_overflow_rejects_the_row_instead_of_panicking() {
         json!({ "sku": "A", "cases": 4_294_967_296_u64, "units_per_case": 4_294_967_296_u64, "units": null })
     );
     assert_eq!(disposition(&result, 3), "accepted");
-    assert_eq!(row(&result, 3)["normalized"]["units"], u64::MAX);
+    assert_eq!(
+        row(&result, 3)["normalized"]["units"],
+        first_good_file_engine::limits::MAX_WHOLE_NUMBER
+    );
     assert_eq!(reasons(&result, 4), ["units overflow"]);
-    assert_eq!(result["total_units"], u64::MAX);
+    // 94906266 x 94906267 = 9007199326062822: fits in 64 bits, not below 2^53.
+    assert_eq!(reasons(&result, 5), ["units overflow"]);
+    assert_eq!(
+        result["total_units"],
+        first_good_file_engine::limits::MAX_WHOLE_NUMBER
+    );
     assert_eq!(result["total_units_overflow"], false);
 }
 
 #[test]
-fn numbers_beyond_64_bits_are_rejected_with_a_reason() {
+fn numbers_beyond_the_exact_range_are_rejected_with_a_reason() {
     let csv = table(&[
         ["A", "18446744073709551616", "1"],
         ["B", "1", "99999999999999999999999"],
+        ["C", "9007199254740992", "1"],
+        ["D", "1", "9007199254740992"],
+        ["E", MAX, "1"],
     ]);
     let result = processed(&csv, &multiply_only(), "");
     assert_eq!(reasons(&result, 2), ["cases is too large"]);
     assert_eq!(row(&result, 2)["normalized"]["cases"], Value::Null);
     assert_eq!(reasons(&result, 3), ["units per case is too large"]);
     assert_eq!(row(&result, 3)["normalized"]["units_per_case"], Value::Null);
+    assert_eq!(reasons(&result, 4), ["cases is too large"]);
+    assert_eq!(reasons(&result, 5), ["units per case is too large"]);
+    assert_eq!(disposition(&result, 6), "accepted");
 }
 
 #[test]
 fn a_total_that_overflows_is_flagged_instead_of_wrapping() {
-    let csv = table(&[
-        ["A", "9223372036854775808", "1"],
-        ["B", "9223372036854775808", "1"],
-    ]);
+    let csv = table(&[["A", MAX, "1"], ["B", "1", "1"]]);
     let result = processed(&csv, &multiply_only(), "");
     assert_eq!(result["accepted"], 2);
     assert_eq!(result["total_units"], Value::Null);
     assert_eq!(result["total_units_overflow"], true);
+}
+
+#[test]
+fn a_sku_that_a_spreadsheet_would_run_as_a_formula_is_rejected() {
+    let csv = table(&[
+        ["=1+1", "1", "1"],
+        ["SKU-@HOME", "1", "1"],
+        [" -A100", "1", "1"],
+        ["-100", "1", "1"],
+        ["A=B", "1", "1"],
+    ]);
+    let steps = recipe(BINDINGS, json!([strip("SKU-"), multiply()]));
+    let result = processed(&csv, &steps, "");
+    let formula =
+        |first: &str| format!("SKU starts with \"{first}\", which spreadsheets run as a formula");
+    assert_eq!(reasons(&result, 2), [formula("=")]);
+    assert_eq!(reasons(&result, 3), [formula("@")]);
+    assert_eq!(reasons(&result, 4), [formula("-")]);
+    // A plain number is not a formula, and "=" later in a SKU is harmless.
+    assert_eq!(disposition(&result, 5), "accepted");
+    assert_eq!(disposition(&result, 6), "accepted");
+
+    // A recipe can strip such a prefix, and an edit can fix the SKU.
+    let stripped = processed(&csv, &recipe(BINDINGS, json!([strip("="), multiply()])), "");
+    assert_eq!(disposition(&stripped, 2), "accepted");
+    let edited = processed(&csv, &steps, r#"{"4":{"sku":"A100"}}"#);
+    assert_eq!(disposition(&edited, 4), "accepted");
 }
 
 #[test]

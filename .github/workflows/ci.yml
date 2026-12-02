@@ -84,9 +84,9 @@ jobs:
         working-directory: server
         run: go vet ./...
 
-      - name: go test
+      - name: go test (race detector)
         working-directory: server
-        run: go test ./...
+        run: go test -race ./...
 
       - name: Demo copies match demo/
         run: |

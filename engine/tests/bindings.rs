@@ -218,6 +218,8 @@ fn inspect_returns_headers_verbatim_and_counts_data_rows() {
             "ok": true,
             "headers": [" Item Code ", "Cases", "", "Pack Size"],
             "rows": 2,
+            "blank_rows": 0,
+            "delimiter": ",",
             "suggested": { "sku": " Item Code ", "cases": "Cases", "units_per_case": "Pack Size" },
         })
     );

@@ -58,7 +58,14 @@ export function InstructionPanel({
   onInsertExample,
 }: InstructionPanelProps) {
   const dirty = draft.trim() !== applied.join("\n").trim();
-  const supported = error?.supported && error.supported.length > 0 ? error.supported : grammar;
+  // The list helps with a line the grammar refused, not with a binding,
+  // header or network problem.
+  const aboutInstructions = error?.code === "unknown_instruction" || error?.code === "invalid_instruction";
+  const supported = !aboutInstructions
+    ? []
+    : error?.supported && error.supported.length > 0
+      ? error.supported
+      : grammar;
   // The server's message already lists the supported forms; show them as a list instead.
   const unknown =
     error?.code === "unknown_instruction" && error.line !== undefined && error.instruction !== undefined;

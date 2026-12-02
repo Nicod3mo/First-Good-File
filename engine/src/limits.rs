@@ -37,6 +37,12 @@ pub const MAX_BINDING_CHARS: usize = 128;
 /// Longest `strip_prefix` prefix, in characters.
 pub const MAX_PREFIX_CHARS: usize = 32;
 
+/// Largest whole number for cases, units per case, units and total units:
+/// 2^53 - 1, the largest integer a browser (JavaScript number) holds exactly,
+/// so the review shows the same digits as the export. Larger values are
+/// rejected with a reason ("cases is too large", "units overflow", ...).
+pub const MAX_WHOLE_NUMBER: u64 = 9_007_199_254_740_991;
+
 /// Most row numbers one duplicate-SKU reason lists before ending with
 /// "and N more". Keeps the result linear in the number of rows even when
 /// thousands of rows share one SKU.

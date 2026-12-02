@@ -66,6 +66,15 @@ export function withRowEdit(
   };
 }
 
+/** `revert_row`: drop the row's overrides so the file's own text applies again. */
+export function withoutRowEdit(state: Record<string, unknown>, row: number): Record<string, unknown> {
+  const parsed = EditsSchema.safeParse(state.edits);
+  const edits = Object.fromEntries(
+    Object.entries(parsed.success ? parsed.data : {}).filter(([key]) => key !== String(row)),
+  );
+  return { ...state, edits, lastEdited: row };
+}
+
 /** `show_more`: reveal another page of rows in one section. */
 export function withMoreRows(
   state: Record<string, unknown>,

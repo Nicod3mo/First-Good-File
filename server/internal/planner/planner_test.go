@@ -5,9 +5,12 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 
 	"github.com/Nicod3mo/First-Good-File/server/internal/demo"
 	"github.com/Nicod3mo/First-Good-File/server/internal/grammar"
@@ -125,7 +129,7 @@ func TestPlanRejectsUnusableAnswers(t *testing.T) {
 		{"stray field", `{"steps":[{"op":"reject_duplicates","field":"sku","note":"x"}]}`, `unknown field "note"`},
 		{"wrong fixed value", `{"steps":[{"op":"multiply","left":"cases","right":"units_per_case","into":"total"}]}`,
 			`"into" must be "units"`},
-		{"prefix with a space", `{"steps":[{"op":"strip_prefix","field":"sku","prefix":"SKU -"}]}`, "printable ASCII"},
+		{"prefix with a space", `{"steps":[{"op":"strip_prefix","field":"sku","prefix":"SKU -"}]}`, "printable characters"},
 		{"order not last", `{"steps":[{"op":"order","rejected":"first"},{"op":"reject_duplicates","field":"sku"}]}`,
 			"must be the last step"},
 		{"multiply twice", `{"steps":[` + grammarJSON(grammar.Multiply()) + `,` + grammarJSON(grammar.Multiply()) + `]}`,
@@ -173,8 +177,18 @@ func TestPlanUpstreamErrors(t *testing.T) {
 		err      error
 		contains string
 	}{
-		{errors.New("dial tcp: connection refused"), "Could not reach the model API."},
+		{&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, "Could not reach the model API."},
+		{&url.Error{Op: "Post", URL: "https://api.example.test/v1/messages", Err: errors.New("no such host")},
+			"Could not reach the model API."},
 		{context.DeadlineExceeded, "did not answer in time"},
+		{&url.Error{Op: "Post", URL: "https://api.example.test/v1/messages", Err: context.DeadlineExceeded},
+			"did not answer in time"},
+		{context.Canceled, "cancelled before the model answered"},
+		// Errors raised inside the SDK say what they are, not "could not reach".
+		{errors.New("streaming is required for operations that may take longer than 10 minutes"),
+			"The model request failed: streaming is required"},
+		{fmt.Errorf("error parsing response json: %w", errors.New("unexpected end of JSON input")),
+			"The model request failed: error parsing response json"},
 	}
 	for _, tt := range tests {
 		_, err := New(&fakeSender{err: tt.err}, "m").Plan(t.Context(), "x", nil)
@@ -391,5 +405,19 @@ func TestParsePlanDirect(t *testing.T) {
 	got, err := ParsePlan(" \n" + demoPlan + "\n ")
 	if err != nil || !reflect.DeepEqual(got, demoPreview) {
 		t.Errorf("ParsePlan = %+v, %v", got, err)
+	}
+}
+
+func TestMaxTokensNeedsNoStreamingForAnyModel(t *testing.T) {
+	// The SDK refuses non-streaming requests above a per-model limit; the
+	// smallest limit it knows is 8192 tokens.
+	for model := range constant.ModelNonStreamingTokens {
+		if _, err := anthropic.CalculateNonStreamingTimeout(MaxTokens, model, nil); err != nil {
+			t.Errorf("model %s: %v", model, err)
+		}
+	}
+	// FIRST_GOOD_FILE_MODEL may name a model the SDK has no limit for.
+	if _, err := anthropic.CalculateNonStreamingTimeout(MaxTokens, "a-model-the-sdk-does-not-list", nil); err != nil {
+		t.Errorf("unlisted model: %v", err)
 	}
 }

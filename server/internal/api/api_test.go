@@ -13,8 +13,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -636,4 +639,205 @@ func TestPanicsBecomeJSONErrors(t *testing.T) {
 	s := &server{log: slog.New(slog.DiscardHandler)}
 	h := s.recovered(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") }))
 	wantError(t, do(t, h, http.MethodGet, "/api/anything", ""), http.StatusInternalServerError, "internal")
+}
+
+// blockingSender holds every model request until release is closed.
+type blockingSender struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingSender) New(ctx context.Context, params anthropic.MessageNewParams, _ ...option.RequestOption) (*anthropic.Message, error) {
+	b.started <- struct{}{}
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return (&fakeSender{reply: demoPlan}).New(ctx, params)
+}
+
+func TestAIPlansRunAtMostTwoAtOnce(t *testing.T) {
+	b := &blockingSender{started: make(chan struct{}, MaxAIInFlight), release: make(chan struct{})}
+	h := New(Config{Planner: planner.New(b, "m")})
+	body := `{"instruction":"reject duplicates"}`
+	var wg sync.WaitGroup
+	codes := make([]int, MaxAIInFlight)
+	for i := range MaxAIInFlight {
+		wg.Go(func() { codes[i] = do(t, h, http.MethodPost, "/api/instructions/ai", body).Code })
+	}
+	for range MaxAIInFlight {
+		<-b.started
+	}
+	rec := do(t, h, http.MethodPost, "/api/instructions/ai", body)
+	e := wantError(t, rec, http.StatusTooManyRequests, "ai_busy")
+	if rec.Header().Get("Retry-After") != "5" || !strings.Contains(e.Error.Message, "Try again in a few seconds") {
+		t.Errorf("busy answer: Retry-After %q, message %q", rec.Header().Get("Retry-After"), e.Error.Message)
+	}
+	close(b.release)
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("plan %d: status %d", i+1, code)
+		}
+	}
+	// Once the plans are done, the next one runs.
+	wantStatus(t, do(t, h, http.MethodPost, "/api/instructions/ai", body), http.StatusOK)
+}
+
+func TestAIPlansPerHourAreLimited(t *testing.T) {
+	f := &fakeSender{reply: demoPlan}
+	h := New(Config{Planner: planner.New(f, "m"), AIPlansPerHour: 1})
+	// A request refused before planning does not use up the allowance.
+	wantError(t, do(t, h, http.MethodPost, "/api/instructions/ai", `{"instruction":"  "}`),
+		http.StatusUnprocessableEntity, "invalid_request")
+	body := `{"instruction":"reject duplicates"}`
+	wantStatus(t, do(t, h, http.MethodPost, "/api/instructions/ai", body), http.StatusOK)
+
+	rec := do(t, h, http.MethodPost, "/api/instructions/ai", body)
+	e := wantError(t, rec, http.StatusTooManyRequests, "ai_rate_limited")
+	if secs, err := strconv.Atoi(rec.Header().Get("Retry-After")); err != nil || secs < 3500 || secs > 3600 {
+		t.Errorf("Retry-After = %q", rec.Header().Get("Retry-After"))
+	}
+	for _, want := range []string{"at most 1 AI plan per hour", "Try again in 60 minutes", "instruction bar"} {
+		if !strings.Contains(e.Error.Message, want) {
+			t.Errorf("message %q does not say %q", e.Error.Message, want)
+		}
+	}
+	if f.calls != 1 {
+		t.Errorf("the model was called %d times; want 1", f.calls)
+	}
+}
+
+func TestPlanLimiterRefillsAtTheHourlyPace(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	l := newPlanLimiter(60, func() time.Time { return now })
+	for i := range maxAIBurst {
+		release, why, _ := l.acquire()
+		if why != limitNone {
+			t.Fatalf("plan %d of the burst refused (%v)", i+1, why)
+		}
+		release()
+	}
+	if _, why, wait := l.acquire(); why != limitRate || wait != time.Minute {
+		t.Fatalf("after the burst: %v, wait %v; want the rate limit and a minute", why, wait)
+	}
+	now = now.Add(30 * time.Second)
+	if _, why, wait := l.acquire(); why != limitRate || wait != 30*time.Second {
+		t.Fatalf("half a minute later: %v, wait %v", why, wait)
+	}
+	now = now.Add(30 * time.Second)
+	release, why, _ := l.acquire()
+	if why != limitNone {
+		t.Fatalf("a minute later: %v", why)
+	}
+	release()
+
+	// A long pause earns back the burst and no more.
+	now = now.Add(24 * time.Hour)
+	for i := range maxAIBurst {
+		release, why, _ := l.acquire()
+		if why != limitNone {
+			t.Fatalf("plan %d after a pause refused (%v)", i+1, why)
+		}
+		release()
+	}
+	if _, why, _ := l.acquire(); why != limitRate {
+		t.Fatalf("plan %d after a pause: %v; want the rate limit", maxAIBurst+1, why)
+	}
+}
+
+func TestPlanLimiterCapsPlansInFlight(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	l := newPlanLimiter(DefaultAIPlansPerHour, func() time.Time { return now })
+	first, _, _ := l.acquire()
+	second, _, _ := l.acquire()
+	if _, why, wait := l.acquire(); why != limitBusy || wait != busyRetry {
+		t.Fatalf("third plan at once: %v, wait %v", why, wait)
+	}
+	first()
+	first() // releasing twice frees one slot only
+	third, why, _ := l.acquire()
+	if why != limitNone {
+		t.Fatalf("after a release: %v", why)
+	}
+	if _, why, _ := l.acquire(); why != limitBusy {
+		t.Fatalf("a double release freed two slots (%v)", why)
+	}
+	second()
+	third()
+	// Three plans ran; the two refused as busy did not count.
+	for i := range maxAIBurst - 3 {
+		release, why, _ := l.acquire()
+		if why != limitNone {
+			t.Fatalf("plan %d refused (%v)", i+4, why)
+		}
+		release()
+	}
+	if _, why, _ := l.acquire(); why != limitRate {
+		t.Fatalf("plan %d: %v; want the rate limit", maxAIBurst+1, why)
+	}
+}
+
+func TestPlanLimiterSettings(t *testing.T) {
+	now := func() time.Time { return time.Time{} }
+	if l := newPlanLimiter(0, now); l.perHour != DefaultAIPlansPerHour {
+		t.Errorf("0 per hour gives %d", l.perHour)
+	}
+	if l := newPlanLimiter(MaxAIPlansPerHour+1, now); l.perHour != MaxAIPlansPerHour {
+		t.Errorf("too many per hour gives %d", l.perHour)
+	}
+	if l := newPlanLimiter(3, now); l.burst != 3 {
+		t.Errorf("3 per hour allows a burst of %v", l.burst)
+	}
+	for wait, want := range map[time.Duration]string{
+		time.Millisecond:         "1 second",
+		30 * time.Second:         "30 seconds",
+		59500 * time.Millisecond: "1 minute",
+		61 * time.Second:         "2 minutes",
+		time.Hour:                "60 minutes",
+	} {
+		if got := waitText(wait); got != want {
+			t.Errorf("waitText(%v) = %q; want %q", wait, got, want)
+		}
+	}
+}
+
+func TestSecurityHeaders(t *testing.T) {
+	h := New(Config{})
+	for _, target := range []string{"/", "/healthz", "/api/capabilities", "/api/nope"} {
+		rec := do(t, h, http.MethodGet, target, "")
+		if got := rec.Header().Get("Content-Security-Policy"); got != ContentSecurityPolicy {
+			t.Errorf("%s: Content-Security-Policy = %q", target, got)
+		}
+		if got := rec.Header().Get("Strict-Transport-Security"); got != "" {
+			t.Errorf("%s over HTTP: Strict-Transport-Security = %q", target, got)
+		}
+	}
+	for _, want := range []string{"script-src 'self' 'wasm-unsafe-eval'", "frame-ancestors 'none'", "object-src 'none'"} {
+		if !strings.Contains(ContentSecurityPolicy, want) {
+			t.Errorf("the policy lacks %q", want)
+		}
+	}
+	if strings.Contains(ContentSecurityPolicy, "unsafe-inline") || strings.Contains(ContentSecurityPolicy, "'unsafe-eval'") {
+		t.Errorf("the policy allows inline code or eval: %s", ContentSecurityPolicy)
+	}
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"TLS":              do(t, h, http.MethodGet, "https://fgf.example/healthz", ""),
+		"HTTPS at a proxy": do(t, h, http.MethodGet, "/healthz", "", "X-Forwarded-Proto", "https"),
+	} {
+		if got := rec.Header().Get("Strict-Transport-Security"); got != "max-age=31536000" {
+			t.Errorf("%s: Strict-Transport-Security = %q", name, got)
+		}
+	}
+}
+
+func TestBindingToARepeatedHeaderIsRefused(t *testing.T) {
+	h := New(Config{})
+	body := `{"instructions":["reject duplicate SKUs"],"bindings":` + demoBindings +
+		`,"headers":["Item Code","Cases","Pack Size","Cases"]}`
+	e := wantError(t, do(t, h, http.MethodPost, "/api/instructions", body), http.StatusUnprocessableEntity, "unknown_header")
+	if e.Error.Header != "Cases" || !strings.Contains(e.Error.Message, "columns 2 and 4") {
+		t.Errorf("error = %+v", e.Error)
+	}
 }

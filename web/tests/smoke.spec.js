@@ -11,6 +11,22 @@ const DEFAULT_INSTRUCTIONS = [
   "show rejected rows first",
 ];
 
+// Every page records Content-Security-Policy violations; each test ends
+// by checking there were none (the server sends a strict policy).
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__cspViolations = [];
+    document.addEventListener("securitypolicyviolation", (event) => {
+      window.__cspViolations.push(`${event.effectiveDirective} blocked ${event.blockedURI || "inline code"}`);
+    });
+  });
+});
+
+test.afterEach(async ({ page }) => {
+  const violations = await page.evaluate(() => window.__cspViolations ?? []).catch(() => []);
+  expect(violations).toEqual([]);
+});
+
 /** @param {import("@playwright/test").Page} page */
 async function expectTotals(page, accepted, rejected, units) {
   await expect(page.locator("#accepted-count")).toHaveText(String(accepted));
@@ -52,7 +68,8 @@ async function expectDemoReview(page) {
 
 /** @param {import("@playwright/test").Page} page */
 async function openDemo(page) {
-  await page.goto("/");
+  const response = await page.goto("/");
+  expect(response?.headers()["content-security-policy"]).toContain("'wasm-unsafe-eval'");
   await page.getByRole("button", { name: "Load demo" }).click();
   await expectDemoReview(page);
 }
@@ -156,6 +173,11 @@ test("fixing the missing pack size moves row 7 to the accepted rows", async ({ p
   expect(await rowOrder(page)).toEqual(["5:rejected", "6:rejected", "2:accepted", "3:accepted", "4:accepted", "7:accepted"]);
 
   await shot(page, testInfo, "04-row-7-accepted.png");
+
+  // Revert drops the edit: row 7 is judged on the file's blank pack size again.
+  await page.locator('[data-row="7"]').getByRole("button", { name: "Revert row 7" }).click();
+  await expectDemoReview(page);
+  await expect(page.locator('[data-row="7"]')).not.toContainText("Edited");
 });
 
 test("an unknown instruction explains the supported forms", async ({ page, request }, testInfo) => {
@@ -194,7 +216,10 @@ test("exports download accepted.csv and rejected.csv with three data rows each",
     expect(download.suggestedFilename()).toBe(filename);
     const path = testInfo.outputPath(filename);
     await download.saveAs(path);
-    const text = await readFile(path, "utf8");
+    const raw = await readFile(path, "utf8");
+    // Only rejected.csv, which people open in a spreadsheet, starts with a byte order mark.
+    expect(raw.startsWith("﻿")).toBe(filename === "rejected.csv");
+    const text = raw.replace(/^﻿/, "");
     const lines = text.split(/\r?\n/).filter((line) => line !== "");
     expect(lines[0]).toBe(header);
     expect(lines).toHaveLength(4);
@@ -228,6 +253,23 @@ test("binding works with renamed headers", async ({ page }, testInfo) => {
   await expect(page.locator('[data-row="2"] [data-field="sku"] [data-kind="normalized"]')).toContainText("1");
 
   await shot(page, testInfo, "06-renamed-headers.png");
+});
+
+test("a CSV dropped on the page is reviewed like an upload", async ({ page }) => {
+  await openDemo(page);
+
+  const dataTransfer = await page.evaluateHandle(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["Item Code,Cases,Pack Size\nSKU-9,2,5\n"], "dropped.csv", { type: "text/csv" }));
+    return transfer;
+  });
+  await page.dispatchEvent("main", "dragenter", { dataTransfer });
+  await expect(page.locator(".drop-overlay")).toBeVisible();
+  await page.dispatchEvent("main", "drop", { dataTransfer });
+  await expect(page.locator(".drop-overlay")).toHaveCount(0);
+
+  await expect(page.locator("#source-meta")).toContainText("dropped.csv");
+  await expectTotals(page, 1, 0, 10);
 });
 
 test("the review fits a phone-width screen", async ({ page }, testInfo) => {
@@ -286,4 +328,194 @@ test("free-form plans are previewed before they apply (model endpoint mocked)", 
   );
 
   await shot(page, testInfo, "08-ai-plan-applied.png");
+});
+
+/** Builds a DataTransfer holding files made in the page: [name, content, type]. */
+async function filesToDrop(page, files) {
+  return page.evaluateHandle((list) => {
+    const transfer = new DataTransfer();
+    for (const [name, content, type] of list) transfer.items.add(new File([content], name, { type }));
+    return transfer;
+  }, files);
+}
+
+test("workbooks and binary files are refused with a hint, and the review stays", async ({ page }, testInfo) => {
+  await openDemo(page);
+
+  // An .xlsx renamed to .csv is caught by its first bytes.
+  const disguised = testInfo.outputPath("stock.csv");
+  await writeFile(disguised, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00]));
+  await page.locator("#csv-file").setInputFiles(disguised);
+  await expect(page.locator("#source-error")).toContainText("stock.csv is a spreadsheet workbook, not a CSV");
+  await expect(page.locator("#source-error")).toContainText("CSV UTF-8");
+  await expectDemoReview(page);
+
+  const workbook = await filesToDrop(page, [["stock.xlsx", "PK", ""]]);
+  await page.dispatchEvent("main", "drop", { dataTransfer: workbook });
+  await expect(page.locator("#source-error")).toContainText("stock.xlsx is a spreadsheet workbook");
+
+  const picture = await filesToDrop(page, [["photo.png", "not a sheet", "image/png"]]);
+  await page.dispatchEvent("main", "drop", { dataTransfer: picture });
+  await expect(page.locator("#source-error")).toContainText("photo.png is not a CSV or a recipe");
+
+  const two = await filesToDrop(page, [
+    ["a.csv", "Item Code,Cases,Pack Size\nA,1,1\n", "text/csv"],
+    ["b.csv", "Item Code,Cases,Pack Size\nB,1,1\n", "text/csv"],
+  ]);
+  await page.dispatchEvent("main", "drop", { dataTransfer: two });
+  await expect(page.locator("#source-error")).toContainText("Drop one file at a time: 2 files were dropped");
+  await expectDemoReview(page);
+});
+
+test("a CSV saved in Windows-1252 is read with a notice", async ({ page }, testInfo) => {
+  await openDemo(page);
+
+  const path = testInfo.outputPath("latin1.csv");
+  await writeFile(path, Buffer.from("Item Code,Cases,Pack Size\nCAFÉ-1,2,3\n", "latin1"));
+  await page.locator("#csv-file").setInputFiles(path);
+
+  await expect(page.locator("#source-meta")).toContainText("Windows-1252");
+  await expect(page.locator("#source-encoding")).toContainText("not UTF-8");
+  await expect(page.locator("p.status")).toHaveText("Loaded latin1.csv: 1 row. Check the column bindings.");
+  await expectTotals(page, 1, 0, 6);
+  await expect(page.locator('[data-row="2"] [data-field="sku"] [data-kind="original"]')).toContainText("CAFÉ-1");
+
+  await shot(page, testInfo, "09-windows-1252.png");
+});
+
+test("a semicolon-separated file is reviewed like a comma-separated one", async ({ page }, testInfo) => {
+  await openDemo(page);
+
+  const path = testInfo.outputPath("semicolons.csv");
+  await writeFile(path, "Item Code;Cases;Pack Size\nSKU-1;2;6\nSKU-2;1;4\n");
+  await page.locator("#csv-file").setInputFiles(path);
+
+  await expect(page.locator("#source-meta")).toContainText("semicolon-separated");
+  await expectTotals(page, 2, 0, 16);
+});
+
+test("picking a column another field uses swaps the two", async ({ page }) => {
+  await openDemo(page);
+
+  await page.locator("#bind-cases").selectOption("Pack Size");
+  await expect(page.locator("#bind-cases")).toHaveValue("Pack Size");
+  await expect(page.locator("#bind-units_per_case")).toHaveValue("Cases");
+  await expect(page.locator("#binding-error")).toHaveCount(0);
+  // Multiplying the other way round gives the same units; row 7's blank cell is now its case count.
+  await expectTotals(page, 3, 3, 32);
+  await expect(page.locator('[data-row="7"] [data-reason]')).toHaveText(["cases must be a whole number of 0 or more"]);
+});
+
+test("a header name that heads two columns cannot be bound", async ({ page }, testInfo) => {
+  await openDemo(page);
+
+  const path = testInfo.outputPath("repeated.csv");
+  await writeFile(path, "Item Code,Qty,Pack Size,Qty\nSKU-1,2,6,1\n");
+  await page.locator("#csv-file").setInputFiles(path);
+
+  await expect(page.locator("#binding-repeated")).toContainText("“Qty” heads more than one column");
+  await expect(page.locator("#bind-sku option:disabled", { hasText: "name repeated" })).toHaveCount(2);
+  // Only two columns can be bound, so the third binding falls on Qty and the server explains why it fails.
+  await expect(page.locator("#binding-error")).toContainText("heads more than one column (columns 2 and 4)");
+  await expect(page.locator("p.status")).toHaveText(
+    "Loaded repeated.csv: 1 row. The column bindings need a fix before review.",
+  );
+
+  await shot(page, testInfo, "10-repeated-header.png");
+});
+
+test("a plan that does not compile leaves the instruction bar alone (model endpoint mocked)", async ({ page }) => {
+  await page.route("**/api/capabilities", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), ai: true } });
+  });
+  let calls = 0;
+  await page.route("**/api/instructions/ai", async (route) => {
+    calls += 1;
+    if (calls === 1) {
+      await route.fulfill({
+        status: 429,
+        headers: { "Retry-After": "5" },
+        json: {
+          error: {
+            code: "ai_busy",
+            message: "Other AI plans are being made on this server right now. Try again in a few seconds.",
+          },
+        },
+      });
+      return;
+    }
+    await route.fulfill({
+      json: {
+        preview: {
+          instructions: ["show rejected rows first", "multiply cases by units per case"],
+          steps: [
+            { op: "order", rejected: "first" },
+            { op: "multiply", left: "cases", right: "units_per_case", into: "units" },
+          ],
+        },
+      },
+    });
+  });
+
+  await openDemo(page);
+  await page.locator("#instructions").fill("reject duplicate SKUs");
+  await page.locator("#ai-instruction").fill("rejected first, then work out the units");
+
+  await page.locator("#ai-preview").click();
+  await expect(page.locator("#ai-error")).toContainText("Try again in a few seconds");
+
+  await page.locator("#ai-preview").click();
+  await expect(page.locator("#ai-plan")).toContainText("show rejected rows first");
+
+  // While the plan is being applied it can be neither applied again nor discarded.
+  let releaseApply = () => {};
+  const applying = new Promise((resolve) => (releaseApply = resolve));
+  await page.route("**/api/instructions", async (route) => {
+    await applying;
+    await route.continue();
+  });
+  await page.locator("#ai-apply").click();
+  await expect(page.locator("#ai-apply")).toHaveText("Applying…");
+  await expect(page.locator("#ai-apply")).toBeDisabled();
+  await expect(page.locator("#ai-discard")).toBeDisabled();
+  releaseApply();
+
+  await expect(page.locator("#ai-error")).toContainText("must be the last instruction");
+  await expect(page.locator("#ai-discard")).toBeEnabled();
+  await expect(page.locator("#ai-plan")).toBeVisible();
+  // The draft the analyst typed is untouched, and the applied recipe is unchanged.
+  await expect(page.locator("#instructions")).toHaveValue("reject duplicate SKUs");
+  await expect(page.locator("#instruction-error")).toHaveCount(0);
+  await expectTotals(page, 3, 3, 32);
+});
+
+test("a file dropped while another one loads is refused, and the first one finishes", async ({ page }) => {
+  await openDemo(page);
+
+  let releaseCompile = () => {};
+  const compiling = new Promise((resolve) => (releaseCompile = resolve));
+  await page.route("**/api/instructions", async (route) => {
+    await compiling;
+    await route.continue();
+  });
+
+  const first = await filesToDrop(page, [["first.csv", "Item Code,Cases,Pack Size\nA,1,2\n", "text/csv"]]);
+  await page.dispatchEvent("main", "drop", { dataTransfer: first });
+  // Controls that would compile against the old headers wait for the file.
+  await expect(page.locator("#bind-sku")).toBeDisabled();
+  await expect(page.locator("#apply-instructions")).toBeDisabled();
+
+  const second = await filesToDrop(page, [["second.csv", "Item Code,Cases,Pack Size\nB,1,1\n", "text/csv"]]);
+  await page.dispatchEvent("main", "drop", { dataTransfer: second });
+  await expect(page.locator("#source-error")).toContainText("A file is still loading");
+  const recipe = await filesToDrop(page, [["recipe.json", "{}", "application/json"]]);
+  await page.dispatchEvent("main", "drop", { dataTransfer: recipe });
+  await expect(page.locator("#recipe-error")).toContainText("recipe.json was not applied");
+
+  releaseCompile();
+  await expect(page.locator("p.status")).toHaveText("Loaded first.csv: 1 row. Check the column bindings.");
+  await expect(page.locator("#source-error")).toHaveCount(0);
+  await expect(page.locator("#bind-sku")).toBeEnabled();
+  await expectTotals(page, 1, 0, 2);
 });
